@@ -257,6 +257,13 @@ below follows from that.
   every 30s, and coming back to the tab triggers one if the last answer is older than
   15s. It used to read once per open and then only on a press, so leaving the panel open
   showed frozen numbers until someone clicked.
+* **A background refresh can never freeze the button.** Each load owns the spinner and the
+  disabled state it turned on, and releases them even when a newer load superseded its
+  answer; a background refresh also yields to a press instead of interrupting it. Without
+  both, an auto-refresh landing mid-press discarded that press's answer *and* the code
+  that would have cleared its spinner — leaving a spinning, unclickable button until the
+  next press. Verified with 113 clicks across two auto-refresh boundaries: none refused,
+  none stuck.
 * **The last aggregate is persisted alongside the rollup**, so the first panel open
   after a host restart is answered from disk.
 
@@ -272,6 +279,25 @@ Measured end to end on that corpus, through the plugin's own route:
 A refresh in the steady state does **no log decodes at all** (`read 0, reused 36`); the
 remainder is one `listSessions`. The displayed total is unchanged across presses, which
 is expected: it only moves when a session log grows.
+
+**What the background refresh costs.** The panel refreshes itself every 30s while open and
+visible, and on returning to the tab. Measured on a corpus of 111 sessions / 25 days /
+5 models, with two live logs being appended by another process (the worst case, because
+those logs must be re-read):
+
+| cost | measured |
+|---|---|
+| response payload | **3.4 KB** (25 days, 5 models) |
+| server work per refresh | **133–175ms**, of which `listSessions` 20–30ms, rollup save 6–8ms, the rest is the changed logs |
+| browser work per refresh | **~27ms** task time, 7.5ms script, 2 layouts, ~1MB heap |
+| steady-state cadence | 2 scans/minute — a duty cycle under 1% |
+
+Presses overlap safely: three simultaneous presses are answered by **one** scan (all three
+return the same `generatedAt`), because `refresh` hands back the scan already in flight.
+Clicks that arrive faster than a scan can finish therefore cost nothing extra; a slow scan
+absorbs the burst. Presses spaced further apart each run their own scan (~35–45ms of work
+when nothing changed), so mashing is bounded by how fast scans are, not by how fast the
+button is clicked.
 
 The totals are not an approximation of the platform's: a session's folded buckets are
 reconciled against its `tokenUsage` total, and across the corpus the panel's grand total

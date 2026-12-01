@@ -821,22 +821,29 @@ test('a stale answer is followed up a bounded number of times', () => {
 });
 
 /**
- * The host never makes a request wait for a scan, so a panel open during one —
- * or a click on the refresh button, which starts one — sees `scanning: true`.
- * That flag is what keeps the panel asking until the scan's own output arrives,
- * and the budget for it can be a slow-cadence one because the host says exactly
- * when the work is still running.
+ * A press now returns its own scan whenever that scan is quick, so `scanning: true`
+ * is what a panel sees for a slow one. The follow-ups for that flag start fast — a
+ * warm scan finishes in 150-600ms, and a fixed 1.5s first poll made every press take
+ * at least that long, measured at 1.5s/3.5s/4.5s/5.0s in a live panel — then back off
+ * to the long cadence, and the budget still covers a cold scan of a large history.
  */
 test('a running scan is followed up on its own longer budget', () => {
   const { __test } = loadClient().mod;
   const scanningTries = __test.SCAN_MAX_TRIES;
   assert.ok(scanningTries > __test.STALE_MAX_TRIES, 'a reported scan may take longer than a cached answer\'s follow-ups');
-  assert.ok(scanningTries * __test.SCAN_RETRY_MS >= 90000, 'the covered wait must outlast a cold scan of a large history');
+  const ramp = __test.SCAN_RETRY_RAMP;
+  let scanningCovered = 0;
+  for (let i = 0; i < scanningTries; i += 1) scanningCovered += __test.staleRetryDelay(i, true);
+  assert.ok(scanningCovered >= 90000, 'the covered wait must outlast a cold scan of a large history, saw ' + scanningCovered + 'ms');
   assert.equal(__test.staleFollowUp({ stale: false, scanning: true, days: [] }, 0), true, 'a running scan is not a final answer');
   assert.equal(__test.staleFollowUp({ stale: false, scanning: true, days: [] }, scanningTries - 1), true, 'the scan budget is not cut short');
   assert.equal(__test.staleFollowUp({ stale: false, scanning: true, days: [] }, scanningTries), false, 'and it is still bounded');
   assert.equal(__test.staleFollowUp({ stale: true, scanning: true, days: [] }, __test.STALE_MAX_TRIES), true, 'a stale answer rides the scan budget, not the short one');
-  assert.equal(__test.staleRetryDelay(0, true), __test.SCAN_RETRY_MS, 'a running scan is polled on its own cadence');
+  // Fast first look: the common scan is over before the slow cadence would have looked.
+  assert.ok(__test.staleRetryDelay(0, true) <= 300, 'the first look at a running scan must be quick, saw ' + __test.staleRetryDelay(0, true));
+  assert.ok(ramp.every((wait, i) => i === 0 || wait >= ramp[i - 1]), 'the scan cadence must never speed up: ' + ramp.join(','));
+  assert.equal(ramp[ramp.length - 1], __test.SCAN_RETRY_MS, 'and it settles on the long cadence');
+  assert.equal(__test.staleRetryDelay(scanningTries * 2, true), __test.SCAN_RETRY_MS, 'a long scan stays on that cadence');
   assert.equal(__test.staleRetryDelay(0, false), 700, 'and a quiet host keeps the original quick first retry');
 });
 

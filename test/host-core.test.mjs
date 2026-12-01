@@ -254,7 +254,7 @@ test('a live session that cannot be observed fails like any other unreadable log
   assert.equal(query.counts.released, query.counts.observations);
 });
 
-test('a request never waits for a scan, not even the first one', async () => {
+test('a press waits briefly for its own scan; a plain read never waits', async () => {
   const session = { header: { id: 's1', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) };
   const query = stubQuery([session]);
   const handlers = createHandlers({ get: () => undefined }, { sessionQuery: query, cachePath: null, aggregateTtlMs: 60000 });
@@ -276,23 +276,39 @@ test('a request never waits for a scan, not even the first one', async () => {
   assert.equal(ready.scanning, false);
   assert.deepEqual(ready.models[0].buckets, [4, 2, 0, 0]);
 
-  // A refresh press with an answer in hand still returns at once and asks the panel
-  // to keep asking until the newer scan lands.
+  // A press with an answer in hand waits for the scan it started, so the common case
+  // is one round trip that returns finished numbers instead of a stale answer plus a
+  // chain of polls (measured: 1.5-5s before this).
   session.events = session.events.concat([
     { type: 'turn/start', time: 1789000001000, data: { turn: 2 } },
     { type: 'step/start', time: 1789000001000, data: { step: 1 } },
     assistant(1789000001000, 2, 1, 'prov', 'm', usage(6, 3, 0, 0)),
   ]);
-  const pressStarted = Date.now();
   const forced = await handlers.refresh({});
-  assert.ok(Date.now() - pressStarted < 50, 'refresh must not run the scan inside the request');
-  assert.deepEqual(forced.models[0].buckets, [4, 2, 0, 0], 'it answers with the numbers it has');
-  assert.equal(forced.stale, true, 'flagged as not being the scan it asked for');
-  assert.equal(forced.scanning, true, 'and as a scan still running');
-  const done = await settled(handlers);
-  assert.equal(done.stale, false);
-  assert.equal(done.scanning, false);
-  assert.deepEqual(done.models[0].buckets, [10, 5, 0, 0], 'the follow-up carries the scan\u2019s own output');
+  assert.deepEqual(forced.models[0].buckets, [10, 5, 0, 0], 'the press returns the scan\u2019s own output');
+  assert.equal(forced.stale, false, 'so it is not reported stale: there is nothing left to poll for');
+  assert.equal(forced.scanning, false);
+
+  // The wait is bounded: a slow scan must not hold the request. With a 40ms budget and
+  // a 300ms listing, the press answers in about the budget and says what is running.
+  const slow = stubQuery([session]);
+  slow.listSessions = () => new Promise((resolve) => setTimeout(() => resolve([{ header: session.header, live: false, persisted: true }]), 300));
+  const patient = createHandlers({ get: () => undefined }, { sessionQuery: slow, cachePath: null, aggregateTtlMs: 60000, pressWaitMs: 40 });
+  await settled(patient);
+  // Quiesce first: a catch-up round may still be running, and this test is about the
+  // scan the press itself starts.
+  for (let i = 0; i < 200; i += 1) {
+    const probe = await patient.summary({});
+    if (probe.scanning === false) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const pressStarted = Date.now();
+  const early = await patient.refresh({});
+  const pressMs = Date.now() - pressStarted;
+  assert.ok(pressMs >= 35 && pressMs < 250, 'a press gives up waiting once its budget expires, saw ' + pressMs + 'ms');
+  assert.equal(early.stale, true, 'and says the scan it asked for is still running');
+  assert.equal(early.scanning, true);
+  await settled(patient);
 });
 
 /**
@@ -811,7 +827,14 @@ test('a scan that fails stops reporting itself instead of spinning forever', asy
   query.listEvents = async () => [{ seq: 0 }, { seq: 1 }];
   query.readSession = async () => { throw new Error('read exploded'); };
   const forced = await handlers.refresh({});
-  assert.equal(forced.scanning, true);
+  // The press waits for its own scan, so by the time it answers the failure has often
+  // already been reported. Either signal is honest: work still running, or an answer
+  // that is this scan's own output. What must never happen is a silently stale answer
+  // presented as a fresh one, which is what this test is about.
+  assert.ok(
+    forced.scanning === true || forced.scope.failed === 1 || forced.error !== '',
+    'the press reports its scan, its contained failure, or its hard failure',
+  );
   let after = await handlers.summary({});
   for (let i = 0; i < 50 && after.scanning === true; i += 1) {
     await new Promise((resolve) => setImmediate(resolve));
@@ -1117,56 +1140,61 @@ async function flushed(cachePath, id) {
 }
 
 /**
- * Pressing Refresh repeatedly is normal — the numbers are being watched — and each
- * press used to redo the whole pass, which starts with `listSessions` and then
- * visits every session. On the corpus this was measured against that meant every
- * single press cost 1-3s. A press landing just after a scan finished is now answered
- * from that scan, so a burst costs one scan.
+ * Every press scans, and presses that overlap share one scan.
+ *
+ * The old rule reused a scan that had finished within the last 600ms. That made a
+ * press a silent no-op — it returned `stale: false, scanning: false`, so the panel
+ * showed no spinner, asked nothing, and the click looked broken; measured in a live
+ * panel, the first of five presses changed nothing at all. Coalescing belongs to
+ * overlapping presses, which `refresh` already does by returning the scan in flight.
  */
-test('a burst of refresh presses costs one scan', async () => {
+test('every press scans, and overlapping presses share one scan', async () => {
   const session = { header: { id: 's1', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) };
   const query = stubQuery([session]);
-  const handlers = createHandlers(
-    { get: () => undefined },
-    // A TTL long enough that polling during `settled` cannot itself start a scan:
-    // with a zero TTL every request is expired, so the burst would always find one
-    // in flight and the floor is what this test is about.
-    { sessionQuery: query, cachePath: null, aggregateTtlMs: 60_000, refreshFloorMs: 60_000 },
-  );
+  const handlers = createHandlers({ get: () => undefined }, { sessionQuery: query, cachePath: null, aggregateTtlMs: 60_000 });
 
-  // The first press scans and settles; the ones right behind it must not.
   const first = await settled(handlers, { force: true });
-  const readsAfterFirst = query.reads.length;
-  assert.equal(readsAfterFirst, 1, 'the first press scans once');
+  assert.equal(query.reads.length, 1, 'the first press scans once');
+  assert.equal(first.stale, false, 'and answers with its own scan');
 
-  for (let i = 0; i < 5; i += 1) {
-    const press = await handlers.refresh({});
-    assert.equal(press.scanning, false, 'a press inside the floor starts no scan');
-    assert.equal(press.stale, false, 'and its numbers are not stale');
-    assert.equal(press.durationMs, first.durationMs, 'the answer is the scan that already ran');
-  }
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(query.reads.length, readsAfterFirst, 'a burst of presses reads nothing more');
+  // Two presses without awaiting between them: the second must join the first rather
+  // than start a second pass.
+  session.events = session.events.concat([
+    { type: 'turn/start', time: 1789000001000, data: { turn: 2 } },
+    { type: 'step/start', time: 1789000001000, data: { step: 1 } },
+    assistant(1789000001000, 2, 1, 'prov', 'm', usage(6, 3, 0, 0)),
+  ]);
+  const before = query.reads.length;
+  const [a, b] = await Promise.all([handlers.refresh({}), handlers.refresh({})]);
+  assert.equal(query.reads.length - before, 1, 'a second press joins the scan already running, so the log is read once');
+  assert.deepEqual(a.models[0].buckets, [10, 5, 0, 0], 'both presses see the scan');
+  assert.deepEqual(b.models[0].buckets, [10, 5, 0, 0]);
+  assert.equal(a.generatedAt, b.generatedAt, 'both answers are the same scan');
+  assert.equal(a.scanning, false);
+  assert.equal(b.scanning, false);
+
+  // A press after it settled starts its own scan — it is never answered from the last
+  // one, which is what used to swallow the click.
+  const press = await handlers.refresh({});
+  assert.equal(press.stale, false, 'a later press returns its own scan');
+  assert.equal(query.reads.length, before + 1, 'and rescans the corpus it was asked about');
 });
 
-test('outside the floor a press scans again', async () => {
+test('a press after a quiet period rescans instead of reusing the last scan', async () => {
   const session = { header: { id: 's1', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) };
   const query = stubQuery([session]);
-  // A zero floor is what a direct caller gets: a press is always a real scan, so a
-  // caller that needs a guaranteed fresh answer is never silently served a cached
-  // one. This is the behaviour the other refresh tests rely on.
   const handlers = createHandlers(
     { get: () => undefined },
-    { sessionQuery: query, cachePath: null, aggregateTtlMs: 0, refreshFloorMs: 0 },
+    { sessionQuery: query, cachePath: null, aggregateTtlMs: 60_000 },
   );
   await settled(handlers);
   assert.equal(query.reads.length, 1, 'the first press scans');
-  // With no floor the press is not answered from the scan that just ran: it is
-  // reported stale because a fresh scan is behind it. That scan may coalesce with
-  // one already in flight — concurrent callers share a pass on purpose — so the
-  // claim here is about the reported freshness, not a read count.
+  // The press is never answered from the scan that just ran: it rescans, and because it
+  // waits for that scan it returns the scan's own output rather than a stale copy.
+  const listingsBefore = query.listings.length;
   const press = await handlers.refresh({});
-  assert.equal(press.stale, true, 'a press past the floor is reported stale while it rescans');
+  assert.equal(press.stale, false, 'a press returns its own scan, not the previous one');
+  assert.equal(query.listings.length, listingsBefore + 1, 'and that scan did list the corpus again');
 });
 
 /**
@@ -1360,13 +1388,13 @@ test('the aggregate is served from cache inside the TTL and refreshed past it', 
   assert.equal(second.warming, undefined);
   assert.equal(query.listings.length, 1, 'no second listing inside the TTL');
   assert.deepEqual(second.models, first.models, 'and the cached aggregate is what answers');
-  const started = Date.now();
+  // A press always rescans, even inside the TTL, and waits for the scan it started —
+  // so it answers with that scan's result instead of the cached aggregate plus a poll.
   const forced = await handlers.refresh({});
-  assert.ok(Date.now() - started < 50, 'but it must not wait for that rescan to finish');
-  assert.equal(forced.stale, true, 'the answer is from before the scan it asked for');
-  assert.equal(forced.scanning, true, 'and the panel must be told a scan is running');
+  assert.equal(forced.stale, false, 'the press returns its own scan, so nothing is pending');
+  assert.equal(forced.scanning, false);
   const done = await settled(handlers);
-  assert.equal(query.listings.length, 2, 'refresh always rescans, just not inside the request');
+  assert.equal(query.listings.length, 2, 'refresh always rescans');
   assert.equal(done.stale, false);
   assert.equal(done.scanning, false);
 });

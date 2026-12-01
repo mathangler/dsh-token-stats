@@ -245,11 +245,18 @@ below follows from that.
 * **`listSessions` is bounded.** It is the only call in a scan that can hang, and
   nothing else in the composition accepts an abort signal; a listing that never
   settles used to leave the request pending forever.
-* **A burst of Refresh presses costs one scan.** A press landing within
-  `DEFAULT_REFRESH_FLOOR_MS` (600ms) of a completed scan is answered from that scan and
-  reported as neither stale nor scanning. It is a floor on re-scanning rather than a
-  result cache, and it is opt-in: a direct caller of the core gets a guaranteed fresh
-  scan unless it asks otherwise.
+* **Every Refresh press is a real scan, and the press waits for it.** This replaced a
+  600ms floor that answered a press from the scan that had just finished. That floor
+  made the button look broken: it returned `stale: false, scanning: false`, so the panel
+  showed no spinner, had nothing to poll, and the click changed nothing — measured in a
+  live panel, the first of five presses was a complete no-op. A press now starts a scan
+  (two overlapping presses still share one) and waits up to `DEFAULT_PRESS_WAIT_MS`
+  (500ms) for it, so a warm scan comes back finished in one round trip: measured
+  40–61ms per press, `stale: false`, no follow-up request.
+* **The panel keeps itself current.** While it is open and visible it rescans quietly
+  every 30s, and coming back to the tab triggers one if the last answer is older than
+  15s. It used to read once per open and then only on a press, so leaving the panel open
+  showed frozen numbers until someone clicked.
 * **The last aggregate is persisted alongside the rollup**, so the first panel open
   after a host restart is answered from disk.
 
@@ -257,7 +264,7 @@ Measured end to end on that corpus, through the plugin's own route:
 | | before | now |
 |---|---|---|
 | first refresh after boot, durable state missing | **blocked 4–9s** | **5ms**, warming, then placed in the background |
-| **pressing Refresh again** | **4–5s every press** | **5–10ms**, and `read 0` |
+| **pressing Refresh again** | **4–5s every press**, later silently no-op | **40–61ms** with the scan's own answer, `read 0` |
 | cold start, until every session is placed | ~20s of log reading | **~3s of bounded background rounds** |
 | restart, rollup on disk | 31.4s | **3ms** |
 | panel open, aggregate cached | 66–83ms | **5–47ms** |
@@ -305,10 +312,11 @@ reason, and that history is never merged, expired, or dropped:
 A panel open is answered at once from one of three places: the 60-second aggregate
 cache, the persisted aggregate, or a `stale: true` answer that is refreshed *behind*
 the response while the panel revalidates and shows a quiet "Refreshing…" hint. An
-explicit refresh rescans the same way. A round that could not list its sessions (a busy
-host) is *skipped*, not failed: the held numbers are re-published with a quiet note and
-the round retries itself, because nothing about a starved process says anything about
-the numbers.
+explicit refresh differs in one way: the server holds that request for up to 500ms so
+the scan it started can answer it, because a press is the one caller that asked for the
+work. A round that could not list its sessions (a busy host) is *skipped*, not failed:
+the held numbers are re-published with a quiet note and the round retries itself,
+because nothing about a starved process says anything about the numbers.
 
 The panel measures its chart slot from the ref callback that attaches it — not
 from an effect, because on a cold open the slot does not exist yet when effects

@@ -255,6 +255,20 @@ below follows from that.
   and parks any shortfall on the newest placed day, under the unknown-model key: totals
   are exact at all times, history stays where it was, and a session the scan can read
   replaces the parked part with its real split as soon as its row moves.
+* **A session the listing no longer mentions is recovered from the store.** Archiving
+  hides a session from `listSessions` but keeps its files, so a scan would stop seeing it:
+  its entry would freeze at the last fold and everything recorded afterwards would be
+  invisible. Every few minutes (and always on the first scan after boot) the scan asks the
+  persistence service for its whole artifact list, and for each session the listing does
+  not mention it reads the platform's row and parks that amount. No log is opened.
+* **Known limit: a forked session can miss its platform row.** The projection cache binds a
+  record to the session's lifecycle *including the inherited fork prefix length*, which is
+  session state and not part of the header a listing carries. For a `isSeeded` session the
+  identity therefore cannot be built from the header, the platform total is not found, and
+  the fold falls back to the log's own events — which excludes the inherited prefix. On this
+  profile that is one seeded session whose own events hold 22.5M against a platform row of
+  58.0M. Counting the inherited prefix here would mean counting a parent's tokens twice, so
+  the number is deliberately the session's own; changing that is a separate decision.
 * **Every Refresh press is a real scan, and the press waits for it.** This replaced a
   600ms floor that answered a press from the scan that had just finished. That floor
   made the button look broken: it returned `stale: false, scanning: false`, so the panel

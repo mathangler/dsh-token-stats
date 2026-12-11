@@ -1127,6 +1127,62 @@ test('a model without a name falls back to its id', () => {
   assert.equal(payload.models[0].model, 'model-x');
 });
 
+/**
+ * An archived session's usage is recovered from the store and the platform's row.
+ *
+ * Archiving removes a session from `listSessions` but not from the store or from the
+ * projection cache, so a scan used to stop seeing it: its entry froze at the last fold
+ * and everything the platform recorded afterwards was invisible for good. Measured on a
+ * real profile: one archived session was 35.4M tokens short, and the total stayed wrong
+ * no matter how many times the panel was refreshed.
+ *
+ * The recovery needs no log read: the store supplies the header the projection cache is
+ * keyed by, the cache supplies the total, and the amount is parked so the panel counts it.
+ */
+test('usage recorded for an archived session is recovered from the store', async () => {
+  const visible = { header: { id: 'live', isSeeded: false, version: 4, createdAt: 1789000000000 }, inheritedEventCount: 0, events: sessionEvents('m', usage(10, 2, 30, 0), 1789000000000) };
+  const archived = { header: { id: 'archived', isSeeded: false, version: 4, createdAt: 1788000000000 } };
+  const query = stubQuery([visible]);
+  const totals = {
+    live: { uncachedInputTokens: 10, outputTokens: 2, cacheReadTokens: 30, cacheWriteTokens: 0 },
+    archived: { uncachedInputTokens: 700, outputTokens: 70, cacheReadTokens: 35000, cacheWriteTokens: 0 },
+  };
+  let asked = 'live';
+  const projectionCache = {
+    recordFor: (id) => {
+      asked = id;
+      return { identity: { formatVersion: 4 }, rows: { tokenUsage: { ver: 2, seq: 40, val: { totals: {}, last: null } } } };
+    },
+  };
+  const projections = { viewCheckpoint: () => ({ tokenUsage: totals[asked] }) };
+  // The store still holds the archived session; the listing does not.
+  const persistence = { list: async () => [{ header: archived.header }, { header: visible.header }] };
+
+  // The store is reached the way the plugin reaches it in production — through the
+  // composition, not through a test option — because passing it as an option would
+  // hide the one mistake this test exists to catch: a backfill that looks for the
+  // service in the option bag and therefore never runs inside the real plugin.
+  const ctx = {
+    get: (name) => (name === 'sessionPersistence' ? persistence : undefined),
+  };
+  const handlers = createHandlers(
+    ctx,
+    { sessionQuery: query, sessionProjectionCache: projectionCache, sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000 },
+  );
+  const first = await settled(handlers);
+  assert.equal(first.scope.archived, 1, 'the archived session is recovered from the store');
+  assert.deepEqual(totalOfWireDays(first.days), [710, 72, 35030, 0], 'and its usage is counted, not dropped');
+  const parked = first.models.find((entry) => entry.key === UNKNOWN_MODEL_KEY);
+  assert.ok(parked !== undefined, 'a split that cannot be derived is parked, not guessed');
+  assert.deepEqual(parked.buckets, [700, 70, 35000, 0], 'the archived amount is parked under the unknown model');
+  const modelTotal = first.models.reduce((acc, entry) => acc.map((value, i) => value + entry.buckets[i]), [0, 0, 0, 0]);
+  assert.deepEqual(modelTotal, [710, 72, 35030, 0], 'the per-model view adds up to the same total');
+
+  // Recovery is idempotent: the next scan must not add it twice.
+  const second = await settled(handlers, { force: true });
+  assert.deepEqual(totalOfWireDays(second.days), [710, 72, 35030, 0], 'a later scan does not double count it');
+});
+
 /** A sessionQuery stub over an in-memory session table. */
 function stubQuery(sessions) {
   const reads = [];

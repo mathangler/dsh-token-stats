@@ -470,6 +470,80 @@ test('a session parked on its platform total is re-visited, and its total is rig
   assert.equal(third.scope.reused, 2);
 });
 
+/**
+ * A session that was placed, then deferred again, must not lose the tokens recorded
+ * since its placement.
+ *
+ * The deferred path keeps the previous day placement — rightly, it is real history —
+ * but it stamped the platform's *new* `seq` on it and kept `placed: true`. The entry
+ * then claimed to be reconciled against the current platform row while its days were
+ * one row behind, so the cheap exit trusted it on every later scan and the gap became
+ * permanent. Measured on a real profile: seven sessions carried 21.3M tokens the panel
+ * never showed, all with `cachedSeq` equal to the platform's `seq`.
+ */
+test('a second deferral keeps the tokens recorded since the last placement', async () => {
+  const sessions = [
+    { header: { id: 'small', isSeeded: false, version: 4, createdAt: 1789000000000 }, inheritedEventCount: 0, events: sessionEvents('m', usage(10, 2, 30, 0), 1789000000000) },
+    { header: { id: 'big', isSeeded: false, version: 4, createdAt: 1789000000000 }, inheritedEventCount: 0, events: sessionEvents('m', usage(1000, 200, 5000, 0), 1789000000000) },
+  ];
+  const query = stubQuery(sessions);
+  const totals = {
+    small: { uncachedInputTokens: 10, outputTokens: 2, cacheReadTokens: 30, cacheWriteTokens: 0 },
+    big: { uncachedInputTokens: 1000, outputTokens: 200, cacheReadTokens: 5000, cacheWriteTokens: 0 },
+  };
+  let seq = 10;
+  let asked = 'big';
+  const projectionCache = {
+    recordFor: (id) => {
+      asked = id;
+      return { identity: { formatVersion: 4 }, rows: { tokenUsage: { ver: 2, seq, val: { totals: {}, last: null } } } };
+    },
+  };
+  const projections = { viewCheckpoint: () => ({ tokenUsage: totals[asked] }) };
+  const handlers = createHandlers(
+    { get: () => undefined },
+    {
+      sessionQuery: query, sessionProjectionCache: projectionCache, sessionProjections: projections,
+      cachePath: null, aggregateTtlMs: 60_000, splitBudgetMs: 30,
+    },
+  );
+  const first = await settled(handlers);
+  assert.equal(first.scope.read, 2, 'the first scan places both sessions');
+  assert.equal(first.scope.deferred, 0);
+
+  // The platform records more usage for 'big', and both markers move. Reading 'small'
+  // now costs more than the whole budget, so 'big' — which sorts after it by size — is
+  // the one deferred.
+  totals.big = { uncachedInputTokens: 3000, outputTokens: 900, cacheReadTokens: 9000, cacheWriteTokens: 0 };
+  seq = 11;
+  const bump = (session, usageTokens) => {
+    session.events = session.events.concat([
+      { type: 'turn/start', time: 1789000001000, data: { turn: 2 } },
+      { type: 'step/start', time: 1789000001000, data: { step: 1 } },
+      assistant(1789000001000, 2, 1, 'prov', 'm', usageTokens),
+    ]);
+  };
+  bump(sessions[0], usage(0, 0, 0, 0));
+  bump(sessions[1], usage(2000, 700, 4000, 0));
+  const fastRead = query.readSession;
+  query.readSession = async (id) => {
+    if (id === 'small') await new Promise((resolve) => setTimeout(resolve, 60));
+    return fastRead(id);
+  };
+
+  const second = await settled(handlers, { force: true });
+  assert.equal(second.scope.deferred, 1, 'the budget only reaches the first session');
+  const expected = [3010, 902, 9030, 0];
+  assert.deepEqual(totalOfWireDays(second.days), expected, 'the deferred session still contributes its current platform total');
+
+  // The next scan has the budget again: it must replace the parked delta with the real
+  // split without double counting what was already placed.
+  query.readSession = fastRead;
+  const third = await settled(handlers, { force: true });
+  assert.equal(third.scope.deferred, 0);
+  assert.deepEqual(totalOfWireDays(third.days), expected, 'the total stays exact across the recovery');
+});
+
 test('the durable rollup is keyed on the log, not on the file that holds it', async () => {
   const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');

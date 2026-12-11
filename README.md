@@ -245,6 +245,16 @@ below follows from that.
 * **`listSessions` is bounded.** It is the only call in a scan that can hang, and
   nothing else in the composition accepts an abort signal; a listing that never
   settles used to leave the request pending forever.
+* **A deferred session still shows the platform's total.** The panel sums day/model
+  placements, and a scan that ran out of budget kept the previous placement while adopting
+  the platform's current row — then stamped that row's `seq` on it and kept `placed: true`,
+  so every later scan trusted it and the missing amount became permanent until the row
+  moved again. That is what "the numbers changed but Refresh does not show it" was:
+  measured on a real profile, 12 entries carried 55.7M tokens the panel never showed.
+  Every scan now reconciles each placement against the platform total it is stamped with
+  and parks any shortfall on the newest placed day, under the unknown-model key: totals
+  are exact at all times, history stays where it was, and a session the scan can read
+  replaces the parked part with its real split as soon as its row moves.
 * **Every Refresh press is a real scan, and the press waits for it.** This replaced a
   600ms floor that answered a press from the scan that had just finished. That floor
   made the button look broken: it returned `stale: false, scanning: false`, so the panel

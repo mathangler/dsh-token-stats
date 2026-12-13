@@ -28,9 +28,16 @@ function mount(config, options = {}) {
   // `requestRejection` (the web server's route `auth` is the fence there), so a stub
   // offers it only when a test asks for a legacy composition.
   const connection = options.connection === undefined ? undefined : options.connection;
+  // The projection change feed, when a test provides one: the plugin subscribes to it to
+  // push updates instead of making the panel poll.
+  const projections = options.projections;
   const ctx = {
     effect: (fn) => { const dispose = fn(); disposers.push(dispose); return dispose; },
-    get: (name) => (name === 'connection' ? connection : undefined),
+    get: (name) => {
+      if (name === 'connection') return connection;
+      if (name === 'sessionProjections') return projections;
+      return undefined;
+    },
     inject: (names, run) => { warmups.push(names); run(); },
     webServer: { register: (route) => { routes.push(route); return () => {}; } },
   };
@@ -38,6 +45,7 @@ function mount(config, options = {}) {
   return {
     route: routes[0],
     warmups,
+    disposers,
     dispose: () => { for (const dispose of disposers) if (typeof dispose === 'function') dispose(); },
   };
 }
@@ -246,4 +254,81 @@ test('the route declares the platform fence, and the legacy one is honoured', as
   served += 1;
   assert.equal(served, 1);
   modern.dispose();
+});
+
+/**
+ * The panel's stream endpoint.
+ *
+ * `GET <channel>/events` must answer as a stream instead of a body envelope, and it must
+ * not be mistaken for a bad POST: the panel opens it once and keeps it, so the handler
+ * leaves the response open rather than ending it.
+ */
+test('the events endpoint answers as a stream, not as a body', async () => {
+  const mounted = mount();
+  const frames = [];
+  const res = {
+    statusCode: 0,
+    headers: {},
+    ended: false,
+    writeHead(status, headers) { this.statusCode = status; this.headers = headers; },
+    setHeader(name, value) { this.headers[String(name).toLowerCase()] = value; },
+    write(frame) { frames.push(String(frame)); },
+    end() { this.ended = true; },
+  };
+  const listeners = {};
+  const req = { method: 'GET', url: CHANNEL + '/events', headers: {}, on: (event, listener) => { listeners[event] = listener; } };
+
+  await mounted.route.handler(req, res);
+  assert.equal(res.statusCode, 200);
+  assert.match(res.headers['content-type'], /text\/event-stream/);
+  assert.ok(frames.some((frame) => frame.startsWith('retry:')), 'the stream advertises its reconnect delay');
+  assert.equal(res.ended, false, 'the response stays open for the life of the panel');
+
+  // A method this route does not serve is still refused with 405, not streamed.
+  const rejected = fakeResponse();
+  await mounted.route.handler(fakeRequest({ method: 'GET', url: CHANNEL + '/summary' }), rejected);
+  assert.equal(rejected.statusCode, 405);
+  assert.equal(rejected.headers.allow, 'POST');
+
+  mounted.dispose();
+});
+
+/**
+ * The change feed is what makes a press unnecessary: when the platform records usage,
+ * the host scans once and every open panel hears about it. A change to any other
+ * projection unit must not wake the panel — `contextPressure` moves constantly and has
+ * nothing to do with the numbers this panel shows.
+ */
+test('a recorded settlement is pushed to an open panel, other units are not', async () => {
+  let listener = null;
+  let unsubscribed = 0;
+  const projections = {
+    onChanged: (fn) => {
+      listener = fn;
+      return () => { unsubscribed += 1; listener = null; };
+    },
+  };
+  const mounted = mount(undefined, { projections });
+  const frames = [];
+  const res = {
+    statusCode: 0,
+    headers: {},
+    writeHead(status, headers) { this.statusCode = status; this.headers = headers; },
+    write(frame) { frames.push(String(frame)); },
+    end() {},
+  };
+  await mounted.route.handler({ method: 'GET', url: CHANNEL + '/events', headers: {}, on: () => {} }, res);
+  const changedFrames = () => frames.filter((frame) => frame.startsWith('event: changed')).length;
+  assert.equal(changedFrames(), 0);
+
+  listener({}, 'contextPressure', {}, 1);
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  assert.equal(changedFrames(), 0, 'a unit this panel does not show must not trigger a scan');
+
+  listener({}, 'tokenUsage', {}, 2);
+  await new Promise((resolve) => setTimeout(resolve, 1400));
+  assert.equal(changedFrames(), 1, 'the settlement reaches the panel without a click');
+
+  mounted.dispose();
+  assert.equal(unsubscribed, 1, 'unloading the plugin unsubscribes from the feed');
 });

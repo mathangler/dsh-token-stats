@@ -20,6 +20,7 @@ import {
   localDayKey,
   readCachedUsage,
   lifecycleIdentity,
+  createEventHub,
   toCount,
   OTHER_MODEL_KEY,
   UNKNOWN_MODEL_KEY,
@@ -343,6 +344,142 @@ test('cached platform totals are read without touching a log', () => {
   // The identity the cache matches on is the lifecycle, and it comes from the
   // listed header alone — no stat, no open, no read.
   assert.deepEqual(asked[0].identity, { formatVersion: 4, createdAt: 1789000000000, cwd: 'C:/w', isSeeded: false, inheritedEventCount: 0 });
+});
+
+/**
+ * 0.3.0 replaced the cache's record lookup with the registry's own zero-I/O read.
+ *
+ * The `tokenUsage` unit now declares a wire view, so the registry hands back the four
+ * totals in their published shape instead of a storage row a caller has to interpret.
+ * This path must work with no `sessionProjectionCache` at all — requiring that service
+ * would silently disable the supported read on a harness that dropped it.
+ */
+test('the registry zero-I/O read answers the totals on its own', () => {
+  const header = { version: 4, id: 's1', createdAt: 1789000000000, cwd: 'C:/w', isSeeded: false };
+  const asked = [];
+  const projections = {
+    getProjectionsFromCache: (given, keys, options) => {
+      asked.push({ given, keys, options });
+      return {
+        asOfSeq: 4242,
+        values: { tokenUsage: { uncachedInputTokens: 10, outputTokens: 4, cacheReadTokens: 300, cacheWriteTokens: 1 } },
+        meta: {},
+      };
+    },
+  };
+
+  const usage = readCachedUsage(undefined, projections, [header]);
+  assert.deepEqual([...usage.keys()], ['s1'], 'no cache service is needed for this read');
+  assert.deepEqual(usage.get('s1').buckets, [10, 4, 300, 1]);
+  assert.equal(usage.get('s1').seq, 4242, 'the row position travels as the change marker');
+  assert.deepEqual(asked[0].keys, ['tokenUsage'], 'only the unit this module reads is selected');
+  assert.deepEqual(asked[0].options, { acceptLowerFormatVersion: true }, 'a row from the previous format generation is still usable');
+});
+
+test('a forked session keeps its own usage instead of the inherited prefix', () => {
+  // A seeded session's platform row folds the inherited fork prefix, so using it would
+  // count a parent session's tokens a second time. The read is deliberately skipped and
+  // the caller falls back to the log's own events — the accounting decision recorded in
+  // the README, not an oversight.
+  const header = { version: 4, id: 'fork', createdAt: 1789000000000, isSeeded: true };
+  let calls = 0;
+  const projections = {
+    getProjectionsFromCache: () => {
+      calls += 1;
+      return { asOfSeq: 9, values: { tokenUsage: { uncachedInputTokens: 1, outputTokens: 1, cacheReadTokens: 1, cacheWriteTokens: 0 } }, meta: {} };
+    },
+    viewCheckpoint: () => ({}),
+  };
+  const projectionCache = { recordFor: () => undefined };
+  assert.equal(readCachedUsage(projectionCache, projections, [header]).size, 0, 'a seeded session is not answered from its platform row');
+  assert.equal(calls, 0, 'and the read is not even attempted');
+});
+
+/**
+ * The modern read is preferred, but the record lookup stays as the pre-0.3.0 path: the
+ * plugin still supports harnesses where only that path exists.
+ */
+test('the supported read wins when both paths are available', () => {
+  const header = { version: 4, id: 's1', createdAt: 1789000000000, isSeeded: false };
+  const rows = { tokenUsage: { ver: 2, seq: 1, val: { totals: { uncachedInputTokens: 1, outputTokens: 1, cacheReadTokens: 1, cacheWriteTokens: 0 }, last: null } } };
+  const projections = {
+    getProjectionsFromCache: () => ({ asOfSeq: 7, values: { tokenUsage: { uncachedInputTokens: 20, outputTokens: 2, cacheReadTokens: 200, cacheWriteTokens: 0 } }, meta: {} }),
+    viewCheckpoint: () => ({ tokenUsage: { uncachedInputTokens: 1, outputTokens: 1, cacheReadTokens: 1, cacheWriteTokens: 0 } }),
+  };
+  const usage = readCachedUsage({ recordFor: () => ({ rows }) }, projections, [header]);
+  assert.deepEqual(usage.get('s1').buckets, [20, 2, 200, 0], 'the registry view answers, not the raw row');
+  assert.equal(usage.get('s1').seq, 7);
+});
+
+/**
+ * The panel only opens a stream when the host says it has one.
+ *
+ * A host without the projection change feed answers `push: false`, so the browser never
+ * opens a connection that will never deliver anything (and never spins on reconnects).
+ */
+test('the payload advertises the push channel only when the host has one', async () => {
+  const session = { header: { id: 's1', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) };
+  const without = createHandlers({ get: () => undefined }, { sessionQuery: stubQuery([session]), cachePath: null, aggregateTtlMs: 60_000 });
+  assert.equal((await settled(without)).push, false, 'no feed, no stream');
+  without.stop();
+
+  const withFeed = createHandlers(
+    { get: () => undefined },
+    { sessionQuery: stubQuery([session]), cachePath: null, aggregateTtlMs: 60_000, push: () => true },
+  );
+  assert.equal((await settled(withFeed)).push, true, 'the panel is told the stream exists');
+  withFeed.stop();
+});
+
+/**
+ * The push channel. Each panel owns one long-lived response; closing either side must
+ * release the socket and its heartbeat, and a broadcast must reach exactly the clients
+ * that are still attached.
+ */
+test('the event hub streams frames and forgets closed panels', () => {
+  const hub = createEventHub({ heartbeatMs: 60_000, retryMs: 1234 });
+  const makeResponse = () => ({
+    status: 0,
+    headers: {},
+    frames: [],
+    ended: false,
+    writeHead(status, headers) { this.status = status; this.headers = headers; },
+    write(frame) { this.frames.push(frame); },
+    end() { this.ended = true; },
+  });
+  const makeRequest = () => {
+    const listeners = {};
+    return { listeners, on: (event, listener) => { listeners[event] = listener; } };
+  };
+
+  const first = makeResponse();
+  const firstRequest = makeRequest();
+  hub.add(firstRequest, first);
+  assert.equal(first.status, 200, 'a stream is opened with 200, not a body envelope');
+  assert.match(first.headers['content-type'], /text\/event-stream/, 'and declares itself a stream');
+  assert.equal(first.headers['cache-control'], 'no-store', 'a proxy must not cache it');
+  assert.ok(first.frames[0].includes('retry: 1234'), 'the browser is told how long to wait before reconnecting');
+
+  const second = makeResponse();
+  hub.add(makeRequest(), second);
+  assert.equal(hub.size(), 2);
+  assert.equal(hub.broadcast(), 2);
+  assert.ok(first.frames.some((frame) => frame.startsWith('event: changed')), 'an open panel is told about new numbers');
+  assert.ok(second.frames.some((frame) => frame.startsWith('event: changed')));
+
+  // Closing the request is how a panel that went away leaves: no socket, no timer, and
+  // no further frames.
+  firstRequest.listeners.close();
+  assert.equal(hub.size(), 1);
+  assert.equal(first.ended, true, 'the abandoned response is ended');
+  hub.broadcast();
+  const framesAfterClose = first.frames.length;
+  hub.broadcast();
+  assert.equal(first.frames.length, framesAfterClose, 'a closed panel receives nothing more');
+
+  hub.close();
+  assert.equal(hub.size(), 0);
+  assert.equal(second.ended, true, 'unloading the plugin ends every stream');
 });
 
 test('the cached path degrades to nothing rather than failing a scan', () => {

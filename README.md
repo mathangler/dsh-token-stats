@@ -261,6 +261,19 @@ below follows from that.
   invisible. Every few minutes (and always on the first scan after boot) the scan asks the
   persistence service for its whole artifact list, and for each session the listing does
   not mention it reads the platform's row and parks that amount. No log is opened.
+* **The platform's totals are read through its supported read face.** 0.3.0 replaced
+  `sessionProjections.viewCheckpoint` with `getProjectionsFromCache(header, keys,
+  { acceptLowerFormatVersion })` and gave the `tokenUsage` unit a wire view, so the plugin
+  now gets the four totals in their published shape instead of decoding a storage row.
+  The older record lookup stays as the pre-0.3.0 path. Both were run side by side over a
+  live corpus (112 sessions): every session agreed to the token, and forked sessions were
+  skipped by both, so the accounting boundary is unchanged.
+* **The panel updates when usage is recorded, not when it polls.** The host subscribes to
+  `sessionProjections.onChanged`, coalesces a burst of settlements into one scan, and
+  pushes a frame to every open panel over `<channel>/events` (a Server-Sent-Events stream
+  with a 20s heartbeat). The 30-second poll remains as a backstop for a harness without
+  the change feed; the payload carries `push: true` only when a stream can actually
+  deliver, so the browser never opens one against a dead endpoint.
 * **Known limit: a forked session can miss its platform row.** The projection cache binds a
   record to the session's lifecycle *including the inherited fork prefix length*, which is
   session state and not part of the header a listing carries. For a `isSeeded` session the

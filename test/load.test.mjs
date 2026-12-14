@@ -1166,6 +1166,8 @@ test('the panel always shows the pager, dimmed when there is nowhere to go', () 
   assert.equal(staleBack.props.disabled, true, 'nothing older than that window holds usage');
   assert.equal(staleForward.props.disabled, true, 'and nothing newer does either, so neither arrow leads anywhere');
 
+});
+
 /**
  * Daily efficiency: the figures the panel derives from the host's per-day counters.
  *
@@ -1259,6 +1261,48 @@ test('the efficiency strip renders its figures, its gaps and its detail', () => 
   assert.ok(emptyTexts.join(' | ').includes(t('effNoTurns')), 'the panel explains the silence');
 });
 
+/**
+ * The detail table previews the window rather than reproducing it: a year-wide window
+ * would otherwise print three hundred rows nobody reads.
+ */
+test('the detail table lists the newest days of the period, and says so', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const today = __test.dayKeyOf(new Date());
+  const days = [];
+  for (let back = 20; back >= 0; back -= 1) {
+    const day = __test.dayKeyOf(__test.addDays(new Date(), -back));
+    days.push({ d: day, b: [100, 0, 0, 0], m: [[0, 100, 0, 0, 0]], s: { turns: 1, steps: 1, toolMs: 1000, llmMs: 1000, open: 0 } });
+  }
+  const model = __test.prepare({
+    generatedAt: 0,
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [100, 0, 0, 0] }],
+    days,
+    range: { first: days[0].d, last: today },
+  });
+  const tree = __test.components.Efficiency({ t, model, metric: 'all', days: days.map((day) => day.d), caliber: t('metricAll') });
+  let rowsShown = 0;
+  const walk = (node) => {
+    if (node === null || node === undefined) return;
+    if (Array.isArray(node)) { for (const child of node) walk(child); return; }
+    // Each listed day carries exactly one date cell.
+    if (node.props !== undefined && node.props !== null && node.props.className === 'dts-eff-day') rowsShown += 1;
+    walk(node.children);
+  };
+  walk(tree);
+  assert.equal(rowsShown, 14, 'fourteen day rows are listed, saw ' + rowsShown);
+  const texts = [];
+  const collect = (node) => {
+    if (node === null || node === undefined) return;
+    if (typeof node === 'string') { texts.push(node); return; }
+    if (Array.isArray(node)) { for (const child of node) collect(child); return; }
+    collect(node.children);
+  };
+  collect(tree);
+  assert.ok(texts.join(' | ').includes(t('effDetailWindow').replace('{n}', '14')), 'and the preview is stated');
+});
+
 test('durations read in the unit a person would use', () => {
   const { __test } = loadClient().mod;
   assert.equal(__test.formatDuration(42_000), '42s');
@@ -1269,5 +1313,4 @@ test('durations read in the unit a person would use', () => {
   assert.equal(__test.formatDuration(2.5 * 3_600_000), '2.5h');
   assert.equal(__test.formatDuration(12 * 3_600_000), '12h', 'a whole number of hours keeps no decimal');
   assert.equal(__test.formatDuration(Number.NaN), '\u2014');
-});
 });

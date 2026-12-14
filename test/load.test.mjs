@@ -1207,7 +1207,50 @@ test('efficiency divides only the days that can be divided', () => {
   assert.equal(eff.open, 1, 'the running turn is reported');
 });
 
-test('the efficiency strip renders its figures, its gaps and its detail', () => {
+/**
+ * The card is its own section, between the two that predate it, and one switch removes it
+ * without touching either of them.
+ */
+test('the efficiency card is a section of its own, and switches off alone', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const today = __test.dayKeyOf(new Date());
+  __test.seedPayload({
+    generatedAt: 0,
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [100, 10, 300, 0] }],
+    days: [{ d: today, b: [100, 10, 300, 0], m: [[0, 100, 10, 300, 0]], s: { turns: 1, steps: 3, toolMs: 4000, llmMs: 6000, open: 0 } }],
+    range: { first: today, last: today },
+  });
+  // The test shim does not call function components, so the card appears in the tree as
+  // the component itself: this asserts where it is wired and with which props, which is
+  // exactly the contract the other two sections depend on.
+  const flatten = (node, out) => {
+    if (node === null || node === undefined) return out;
+    if (Array.isArray(node)) { for (const child of node) flatten(child, out); return out; }
+    out.push(node);
+    flatten(node.children, out);
+    return out;
+  };
+  const body = (tree) => flatten(tree, []).find((node) => node.props !== undefined && node.props !== null && node.props.className === 'dts-body');
+
+  const shown = body(__test.createPanel({}, { translate: t, subscribeLocale: () => () => {} })());
+  assert.ok(shown !== undefined, 'the panel body must render');
+  const children = shown.children.filter((child) => child !== null && child !== undefined);
+  const strip = children.findIndex((child) => child.type === __test.components.EfficiencySection);
+  assert.ok(strip > 0, 'the card must not be the first block, saw index ' + strip);
+  const isSection = (child) => child.props !== undefined && child.props !== null && child.props.className === 'dts-section';
+  assert.ok(isSection(children[strip - 1]), 'the block before it is the daily section');
+  assert.ok(children.slice(strip + 1).some(isSection), 'and the model section follows it');
+  assert.equal(children[strip].props.rangeOptions[0].value, 'today', 'the card offers today as its first range');
+  assert.equal(children[strip].props.preset, '7', 'and starts on the week');
+
+  const hidden = body(__test.createPanel({}, { translate: t, subscribeLocale: () => () => {}, showEfficiency: false })());
+  assert.equal(flatten(hidden, []).filter((node) => node.type === __test.components.EfficiencySection).length, 0, 'the switch removes exactly that card');
+  assert.ok(flatten(hidden, []).filter((node) => node.props !== undefined && node.props !== null && node.props.className === 'dts-section').length >= 2, 'and leaves the others in place');
+});
+
+test('the efficiency card frames its figures and explains its gaps', () => {
   const { __test } = loadClient().mod;
   const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
   const today = __test.dayKeyOf(new Date());
@@ -1217,15 +1260,22 @@ test('the efficiency strip renders its figures, its gaps and its detail', () => 
     scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
     models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [400, 0, 0, 0] }],
     days: [
-      { d: yesterday, b: [200, 0, 0, 0], m: [[0, 200, 0, 0, 0]], s: { turns: 1, steps: 2, toolMs: 180000, llmMs: 60000, open: 1 } },
+      { d: yesterday, b: [100, 10, 300, 0], m: [[0, 100, 10, 300, 0]], s: { turns: 2, steps: 6, toolMs: 180000, llmMs: 60000, open: 1 } },
       { d: today, b: [200, 0, 0, 0], m: [[0, 200, 0, 0, 0]] },
     ],
     range: { first: yesterday, last: today },
   };
   const model = __test.prepare(payload);
-  const days = [yesterday, today];
-  const tree = __test.components.Efficiency({ t, model, metric: 'all', days, caliber: t('metricAll') });
-  assert.equal(classCount([tree], 'dts-eff-cell'), 3, 'three figures, one per cell');
+  const tree = __test.components.EfficiencySection({
+    t,
+    model,
+    metric: 'all',
+    preset: '7',
+    onPreset: () => {},
+    rangeOptions: [{ value: 'today', label: t('rangeToday') }, { value: '7', label: t('range7') }],
+  });
+  assert.equal(classCount([tree], 'dts-eff-box'), 4, 'four framed figures');
+  assert.equal(classCount([tree], 'dts-bar-block'), 2, 'a time bar and a usage bar');
   const texts = [];
   const walk = (node) => {
     if (node === null || node === undefined) return;
@@ -1235,40 +1285,47 @@ test('the efficiency strip renders its figures, its gaps and its detail', () => 
   };
   walk(tree);
   const joined = texts.join(' | ');
-  assert.ok(joined.includes(t('effExcluded').replace('{n}', '1')), 'the excluded day is reported, saw ' + joined);
-  assert.ok(joined.includes(t('effInFlight')), 'and the running turn is explained');
+  assert.ok(joined.includes(t('effExcluded').replace('{n}', '1')), 'the undividable day is reported, saw ' + joined);
+  assert.ok(joined.includes(t('effOpenTurns').replace('{n}', '1')), 'the running turn is reported');
+  assert.ok(joined.includes(t('effGrowing')), 'today still growing is stated');
   assert.ok(joined.includes(t('effRunning')), 'the day itself is marked as running');
-  assert.ok(joined.includes(t('effDetailTitle')), 'the detail is present, folded away');
-  assert.ok(texts.includes('\u2014'), 'the undividable day shows a dash rather than a number');
-
-  // A window with no completed turn says so instead of drawing three empty cells.
-  const empty = __test.components.Efficiency({
-    t,
-    model: __test.prepare({ ...payload, days: [{ d: today, b: [200, 0, 0, 0], m: [[0, 200, 0, 0, 0]], s: { turns: 0, steps: 0, toolMs: 0, llmMs: 0, open: 0 } }] }),
-    metric: 'all',
-    days: [today],
-    caliber: t('metricAll'),
-  });
-  assert.equal(classCount([empty], 'dts-eff-cell'), 0, 'no figures when nothing can be divided');
-  const emptyTexts = [];
-  const walkEmpty = (node) => {
-    if (node === null || node === undefined) return;
-    if (typeof node === 'string') { emptyTexts.push(node); return; }
-    if (Array.isArray(node)) { for (const child of node) walkEmpty(child); return; }
-    walkEmpty(node.children);
-  };
-  walkEmpty(empty);
-  assert.ok(emptyTexts.join(' | ').includes(t('effNoTurns')), 'the panel explains the silence');
+  assert.ok(joined.includes(t('effSteps')), 'steps per turn has its own frame');
+  assert.ok(joined.includes('%'), 'the bars state their shares');
+  // Nothing in this card may look like a comparison: no arrows, no "vs" wording.
+  assert.ok(!/[↑↓]/.test(joined), 'no period-over-period badges, saw ' + joined);
+  assert.ok(!/[+−]\s*\d/.test(joined), 'no signed deltas either');
 });
 
-/**
- * The detail table previews the window rather than reproducing it: a year-wide window
- * would otherwise print three hundred rows nobody reads.
- */
-test('the detail table lists the newest days of the period, and says so', () => {
+test('today is a first-class range, and its table is one row', () => {
   const { __test } = loadClient().mod;
   const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
   const today = __test.dayKeyOf(new Date());
+  const model = __test.prepare({
+    generatedAt: 0,
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [100, 0, 0, 0] }],
+    days: [{ d: today, b: [100, 0, 0, 0], m: [[0, 100, 0, 0, 0]], s: { turns: 1, steps: 2, toolMs: 1000, llmMs: 1000, open: 0 } }],
+    range: { first: today, last: today },
+  });
+  assert.deepEqual(__test.presetRange('today', model), { from: today, to: today }, 'today spans exactly one day');
+  const tree = __test.components.EfficiencySection({
+    t, model, metric: 'all', preset: 'today', onPreset: () => {},
+    rangeOptions: [{ value: 'today', label: t('rangeToday') }, { value: '7', label: t('range7') }],
+  });
+  let dayRows = 0;
+  const walk = (node) => {
+    if (node === null || node === undefined) return;
+    if (Array.isArray(node)) { for (const child of node) walk(child); return; }
+    if (node.props !== undefined && node.props !== null && node.props.className === 'dts-eff-day') dayRows += 1;
+    walk(node.children);
+  };
+  walk(tree);
+  assert.equal(dayRows, 1, 'the today view lists exactly one day');
+});
+
+test('the detail table lists the newest days of the period, and says so', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
   const days = [];
   for (let back = 20; back >= 0; back -= 1) {
     const day = __test.dayKeyOf(__test.addDays(new Date(), -back));
@@ -1279,14 +1336,16 @@ test('the detail table lists the newest days of the period, and says so', () => 
     scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
     models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [100, 0, 0, 0] }],
     days,
-    range: { first: days[0].d, last: today },
+    range: { first: days[0].d, last: days[days.length - 1].d },
   });
-  const tree = __test.components.Efficiency({ t, model, metric: 'all', days: days.map((day) => day.d), caliber: t('metricAll') });
+  const tree = __test.components.EfficiencySection({
+    t, model, metric: 'all', preset: '30', onPreset: () => {},
+    rangeOptions: [{ value: '30', label: t('range30') }],
+  });
   let rowsShown = 0;
   const walk = (node) => {
     if (node === null || node === undefined) return;
     if (Array.isArray(node)) { for (const child of node) walk(child); return; }
-    // Each listed day carries exactly one date cell.
     if (node.props !== undefined && node.props !== null && node.props.className === 'dts-eff-day') rowsShown += 1;
     walk(node.children);
   };

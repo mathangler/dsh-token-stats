@@ -262,16 +262,23 @@ below follows from that.
   persistence service for its whole artifact list, and for each session the listing does
   not mention it reads the platform's row and parks that amount. No log is opened.
 * **The platform's totals are read through its supported read face.** 0.3.0 replaced
-* **The daily card also answers "was that day efficient?"** Each day now carries its
-  turn and step counts and its model/tool wall time, folded from the same log read that
-  produced its tokens, so the panel shows per-turn usage (in the selected caliber),
-  per-turn time, and the share of time spent in tools, plus a collapsible per-day table.
-  The platform's own `sessionStats` unit cannot do this: it is whole-log, so it can say
-  "this session took 40 minutes" but never "last Tuesday took 40 minutes". A day that
-  cannot be divided — usage with no completed turn, or a placement that came from the
-  platform total alone — is left out of the averages and reported, never averaged in as
-  a zero. Measured here: a median day is 11 turns, 17.7M tokens per turn (97.5% of it
-  cache-read context) and 42% of its wall time in tools.
+* **An efficiency card answers "was that work worth it?"** Each day carries its turn and
+    step counts and its model/tool wall time, folded from the same log read that produced
+    its tokens. The card is its own settings section, with its own range — today, 7 days,
+    30, 90, this year, or everything — and shows four framed figures (usage per turn in the
+    selected caliber, time per turn, tool share, steps per turn), two composition bars
+    (model vs tools; cache read vs uncached input vs output) and a folded per-day table.
+    It is between the daily and the model sections on purpose: it is about neither alone.
+    `showEfficiency: false` removes the card and nothing else.
+    Deliberately absent: a period-over-period figure. A window here holds five to
+    seventeen turns, so a percentage change mostly measures which day a long task landed
+    on — a number that cannot be trusted is worse than no number.
+    The platform's own `sessionStats` unit cannot do this: it is whole-log, so it can say
+    "this session took 40 minutes" but never "last Tuesday took 40 minutes". A day that
+    cannot be divided — usage with no completed turn, or a placement that came from the
+    platform total alone — is left out of the averages and reported, never averaged in as
+    a zero. Measured here: a median day is 11 turns, 17.7M tokens per turn (97.5% of it
+    cache-read context) and 42% of its wall time in tools.
 * **The platform's totals are read through its supported read face.** 0.3.0 replaced
   `sessionProjections.viewCheckpoint` with `getProjectionsFromCache(header, keys,
   { acceptLowerFormatVersion })` and gave the `tokenUsage` unit a wire view, so the plugin

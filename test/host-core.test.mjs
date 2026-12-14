@@ -83,6 +83,29 @@ test('a fold counts turns, steps and wall time on their days', () => {
   assert.deepEqual(folded.stats[DAY], { turns: 1, steps: 1, toolMs: 2000, llmMs: 1000, open: 0 });
 });
 
+/**
+ * The result event names its call one level down, inside the assembled message.
+ *
+ * Reading only the flat shape paired nothing and reported zero tool time on every day —
+ * a silent zero, which is worse than a missing figure because it looks like an answer.
+ */
+test('a tool result is paired through the message source', () => {
+  const at = 1789000000000;
+  const folded = foldSession([
+    { type: 'turn/start', time: at, data: { turn: 1 } },
+    { type: 'step/start', time: at, data: { step: 1 } },
+    { type: 'tool/call', time: at, data: { turn: 1, step: 1, callId: 'call_00_abc|uuid', name: 'glob' } },
+    {
+      type: 'tool/result',
+      time: at + 2500,
+      data: { turn: 1, step: 1, message: { role: 'tool', source: { kind: 'tool', callId: 'call_00_abc|uuid' } }, toolCallId: 'call_00_abc|uuid' },
+    },
+    { type: 'step/end', time: at + 2600, data: { turn: 1, step: 1 } },
+    { type: 'turn/end', time: at + 2600, data: { turn: 1 } },
+  ], { dayKey: () => DAY });
+  assert.equal(folded.stats[DAY].toolMs, 2500, 'the pair is matched through the nested id');
+});
+
 test('a turn still in flight is counted, and reported as open', () => {
   // Its tokens are already billed to today, so today's "per turn" runs high until it
   // ends. Saying how many turns are open is what lets the panel explain that instead of

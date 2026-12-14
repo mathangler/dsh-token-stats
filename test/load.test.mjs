@@ -1291,6 +1291,10 @@ test('the efficiency card frames its figures and explains its gaps', () => {
   assert.ok(joined.includes(t('effRunning')), 'the day itself is marked as running');
   assert.ok(joined.includes(t('effSteps')), 'steps per turn has its own frame');
   assert.ok(joined.includes('%'), 'the bars state their shares');
+  // The header must name what the column holds: "工具" over a column of 36.3% reads as a
+  // duration, which it is not.
+  assert.ok(joined.includes(t('effToolShareCol')), 'the tool column names itself');
+  assert.notEqual(t('effToolShareCol'), t('effToolTime'), 'and does not reuse the duration label');
   // Nothing in this card may look like a comparison: no arrows, no "vs" wording.
   assert.ok(!/[↑↓]/.test(joined), 'no period-over-period badges, saw ' + joined);
   assert.ok(!/[+−]\s*\d/.test(joined), 'no signed deltas either');

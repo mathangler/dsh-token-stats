@@ -1165,4 +1165,109 @@ test('the panel always shows the pager, dimmed when there is nowhere to go', () 
   const [staleBack, staleForward] = staleOnly.arrows;
   assert.equal(staleBack.props.disabled, true, 'nothing older than that window holds usage');
   assert.equal(staleForward.props.disabled, true, 'and nothing newer does either, so neither arrow leads anywhere');
+
+/**
+ * Daily efficiency: the figures the panel derives from the host's per-day counters.
+ *
+ * The contract that matters is what happens to a day that cannot be divided: it must be
+ * left out of the averages and reported, never averaged in as a zero.
+ */
+test('efficiency divides only the days that can be divided', () => {
+  const { __test } = loadClient().mod;
+  const today = __test.dayKeyOf(new Date());
+  const yesterday = __test.dayKeyOf(__test.addDays(new Date(), -1));
+  const older = __test.dayKeyOf(__test.addDays(new Date(), -2));
+  const payload = {
+    generatedAt: 0,
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [600, 0, 0, 0] }],
+    days: [
+      // Two turns, equal model and tool time.
+      { d: older, b: [100, 0, 0, 0], m: [[0, 100, 0, 0, 0]], s: { turns: 2, steps: 4, toolMs: 60000, llmMs: 60000, open: 0 } },
+      // One turn, still running, mostly tool time.
+      { d: yesterday, b: [200, 0, 0, 0], m: [[0, 200, 0, 0, 0]], s: { turns: 1, steps: 2, toolMs: 180000, llmMs: 60000, open: 1 } },
+      // Usage but no counters at all: a split that came from the platform total alone.
+      { d: today, b: [300, 0, 0, 0], m: [[0, 300, 0, 0, 0]] },
+    ],
+    range: { first: older, last: today },
+  };
+  const model = __test.prepare(payload);
+  assert.ok(model.stats.has(older), 'a day with counters is indexed');
+  assert.equal(model.stats.has(today), false, 'a day without them is not');
+
+  const eff = __test.summarizeEfficiency(model, [older, yesterday, today], 'all');
+  assert.equal(eff.turns, 3);
+  assert.equal(eff.excluded, 1, 'the undividable day is counted as excluded');
+  assert.equal(eff.tokens, 300, 'and its tokens stay out of the average');
+  assert.equal(eff.perTurn, 100);
+  assert.equal(eff.turnMs, 120000, '(60s + 180s + 60s + 60s) over three turns');
+  assert.equal(Number(eff.share.toFixed(1)), 66.7, 'tool share is tool over model + tool');
+  assert.equal(eff.open, 1, 'the running turn is reported');
+});
+
+test('the efficiency strip renders its figures, its gaps and its detail', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const today = __test.dayKeyOf(new Date());
+  const yesterday = __test.dayKeyOf(__test.addDays(new Date(), -1));
+  const payload = {
+    generatedAt: 0,
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [400, 0, 0, 0] }],
+    days: [
+      { d: yesterday, b: [200, 0, 0, 0], m: [[0, 200, 0, 0, 0]], s: { turns: 1, steps: 2, toolMs: 180000, llmMs: 60000, open: 1 } },
+      { d: today, b: [200, 0, 0, 0], m: [[0, 200, 0, 0, 0]] },
+    ],
+    range: { first: yesterday, last: today },
+  };
+  const model = __test.prepare(payload);
+  const days = [yesterday, today];
+  const tree = __test.components.Efficiency({ t, model, metric: 'all', days, caliber: t('metricAll') });
+  assert.equal(classCount([tree], 'dts-eff-cell'), 3, 'three figures, one per cell');
+  const texts = [];
+  const walk = (node) => {
+    if (node === null || node === undefined) return;
+    if (typeof node === 'string') { texts.push(node); return; }
+    if (Array.isArray(node)) { for (const child of node) walk(child); return; }
+    walk(node.children);
+  };
+  walk(tree);
+  const joined = texts.join(' | ');
+  assert.ok(joined.includes(t('effExcluded').replace('{n}', '1')), 'the excluded day is reported, saw ' + joined);
+  assert.ok(joined.includes(t('effInFlight')), 'and the running turn is explained');
+  assert.ok(joined.includes(t('effRunning')), 'the day itself is marked as running');
+  assert.ok(joined.includes(t('effDetailTitle')), 'the detail is present, folded away');
+  assert.ok(texts.includes('\u2014'), 'the undividable day shows a dash rather than a number');
+
+  // A window with no completed turn says so instead of drawing three empty cells.
+  const empty = __test.components.Efficiency({
+    t,
+    model: __test.prepare({ ...payload, days: [{ d: today, b: [200, 0, 0, 0], m: [[0, 200, 0, 0, 0]], s: { turns: 0, steps: 0, toolMs: 0, llmMs: 0, open: 0 } }] }),
+    metric: 'all',
+    days: [today],
+    caliber: t('metricAll'),
+  });
+  assert.equal(classCount([empty], 'dts-eff-cell'), 0, 'no figures when nothing can be divided');
+  const emptyTexts = [];
+  const walkEmpty = (node) => {
+    if (node === null || node === undefined) return;
+    if (typeof node === 'string') { emptyTexts.push(node); return; }
+    if (Array.isArray(node)) { for (const child of node) walkEmpty(child); return; }
+    walkEmpty(node.children);
+  };
+  walkEmpty(empty);
+  assert.ok(emptyTexts.join(' | ').includes(t('effNoTurns')), 'the panel explains the silence');
+});
+
+test('durations read in the unit a person would use', () => {
+  const { __test } = loadClient().mod;
+  assert.equal(__test.formatDuration(42_000), '42s');
+  assert.equal(__test.formatDuration(89_000), '89s');
+  assert.equal(__test.formatDuration(90_000), '2m', 'ninety seconds rounds to minutes');
+  assert.equal(__test.formatDuration(37 * 60_000), '37m');
+  assert.equal(__test.formatDuration(89 * 60_000), '89m');
+  assert.equal(__test.formatDuration(2.5 * 3_600_000), '2.5h');
+  assert.equal(__test.formatDuration(12 * 3_600_000), '12h', 'a whole number of hours keeps no decimal');
+  assert.equal(__test.formatDuration(Number.NaN), '\u2014');
+});
 });

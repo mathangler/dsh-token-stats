@@ -61,6 +61,127 @@ test('one assistant message becomes one day × model bucket set', () => {
   assert.equal(folded.unpriced, 0);
 });
 
+/**
+ * Daily efficiency counters, folded from the same pass as the tokens.
+ *
+ * The platform's `sessionStats` unit is whole-log, so this is the only way a *daily*
+ * per-turn figure can exist. The rules the panel promises: a turn counts on the day it
+ * started, steps count on the day they landed, model time is one step's start to its
+ * message, and tool time is one call to its result.
+ */
+test('a fold counts turns, steps and wall time on their days', () => {
+  const at = 1789000000000;
+  const folded = foldSession([
+    { type: 'turn/start', time: at, data: { turn: 1 } },
+    { type: 'step/start', time: at, data: { step: 1 } },
+    assistant(at + 1000, 1, 1, 'prov', 'mod', usage(10, 4, 0, 0)),
+    { type: 'tool/call', time: at + 1500, data: { callId: 'c1', name: 'bash' } },
+    { type: 'tool/result', time: at + 3500, data: { callId: 'c1' } },
+    { type: 'step/end', time: at + 4000, data: { turn: 1, step: 1 } },
+    { type: 'turn/end', time: at + 4000, data: { turn: 1 } },
+  ], { dayKey: () => DAY });
+  assert.deepEqual(folded.stats[DAY], { turns: 1, steps: 1, toolMs: 2000, llmMs: 1000, open: 0 });
+});
+
+test('a turn still in flight is counted, and reported as open', () => {
+  // Its tokens are already billed to today, so today's "per turn" runs high until it
+  // ends. Saying how many turns are open is what lets the panel explain that instead of
+  // quietly overstating the day.
+  const at = 1789000000000;
+  const folded = foldSession([
+    { type: 'turn/start', time: at, data: { turn: 1 } },
+    { type: 'step/start', time: at, data: { step: 1 } },
+    assistant(at + 500, 1, 1, 'prov', 'mod', usage(10, 4, 0, 0)),
+    { type: 'step/end', time: at + 900, data: { turn: 1, step: 1 } },
+  ], { dayKey: () => DAY });
+  assert.equal(folded.stats[DAY].turns, 1, 'a turn that closed a step counts');
+  assert.equal(folded.stats[DAY].open, 1, 'and it is flagged as still running');
+});
+
+test('a turn that crossed midnight counts where it started, its steps where they landed', () => {
+  const at = 1789000000000;
+  const dayKey = (time) => (time < at + 5000 ? 'd1' : 'd2');
+  const folded = foldSession([
+    { type: 'turn/start', time: at, data: { turn: 1 } },
+    { type: 'step/start', time: at, data: { step: 1 } },
+    assistant(at + 1000, 1, 1, 'prov', 'mod', usage(10, 4, 0, 0)),
+    { type: 'step/end', time: at + 6000, data: { turn: 1, step: 1 } },
+    { type: 'turn/end', time: at + 6000, data: { turn: 1 } },
+  ], { dayKey });
+  assert.equal(folded.stats.d1.turns, 1, 'the turn belongs to the day it began');
+  assert.equal(folded.stats.d1.steps, 0, 'but its step landed on the next day');
+  assert.equal(folded.stats.d2.steps, 1);
+  assert.equal(folded.stats.d1.llmMs, 1000, 'model time is attributed to the step it timed');
+});
+
+test('a step with no message costs steps but no model time', () => {
+  const at = 1789000000000;
+  const folded = foldSession([
+    { type: 'turn/start', time: at, data: { turn: 1 } },
+    { type: 'step/start', time: at, data: { step: 1 } },
+    { type: 'step/end', time: at + 3000, data: { turn: 1, step: 1 } },
+    { type: 'turn/end', time: at + 3000, data: { turn: 1 } },
+  ], { dayKey: () => DAY });
+  assert.equal(folded.stats[DAY].steps, 1);
+  assert.equal(folded.stats[DAY].llmMs, 0, 'a failed step produced no message to time');
+});
+
+test('the payload carries the counters, and only where they are known', () => {
+  const at = 1789000000000;
+  const folded = foldSession([
+    { type: 'turn/start', time: at, data: { turn: 1 } },
+    { type: 'step/start', time: at, data: { step: 1 } },
+    assistant(at + 1000, 1, 1, 'prov', 'mod', usage(10, 4, 0, 0)),
+    { type: 'tool/call', time: at + 1100, data: { callId: 'c1' } },
+    { type: 'tool/result', time: at + 2100, data: { callId: 'c1' } },
+    { type: 'step/end', time: at + 2200, data: { turn: 1, step: 1 } },
+    { type: 'turn/end', time: at + 2200, data: { turn: 1 } },
+  ], { dayKey: () => DAY });
+  const known = buildPayload(new Map([['s1', { version: 3, marker: 'm', days: folded.days, stats: folded.stats, placed: true }]]), new Map(), 16);
+  assert.deepEqual(known.days.find((entry) => entry.d === DAY).s, { turns: 1, steps: 1, toolMs: 1000, llmMs: 1000, open: 0 });
+
+  // A session whose split came from the platform total alone has tokens but no
+  // counters; the day must say "unknown" rather than "zero", because the panel renders
+  // those two differently.
+  const unknown = buildPayload(new Map([['s1', { version: 3, marker: 'm', days: { [DAY]: { 'prov/mod': [1, 1, 0, 0] } }, placed: true }]]), new Map(), 16);
+  assert.equal(unknown.days[0].s, undefined, 'an unread session reports no counters');
+});
+
+test('a rollup written before the counters existed is re-read, not trusted', async () => {
+  const { mkdtemp, readFile, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  try {
+    const session = { header: { id: 's1', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) };
+    const query = stubQuery([session]);
+    // Shaped exactly like a 0.3.x rollup: the file is readable, the row's split is
+    // placed, but there is no `stats` and therefore no turn counts anywhere.
+    await writeFile(cachePath, JSON.stringify({
+      version: 2,
+      savedAt: Date.now(),
+      sessions: { s1: { marker: 'stale', days: { [DAY]: { 'prov/m': [4, 2, 0, 0] } } } },
+      aggregate: null,
+    }));
+    const handlers = createHandlers({ get: () => undefined }, { sessionQuery: query, cachePath, aggregateTtlMs: 0 });
+    const payload = await settled(handlers);
+    assert.deepEqual(query.reads, ['s1'], 'the log is read once to derive the counters');
+    assert.ok(payload.days.some((entry) => entry.d === DAY && entry.s !== undefined), 'and the counters appear');
+    handlers.stop();
+    // The write is debounced and best-effort, so it is polled rather than assumed.
+    let written = {};
+    for (let i = 0; i < 80; i += 1) {
+      written = JSON.parse(await readFile(cachePath, 'utf8'));
+      if (written.version === 3 && written.sessions !== undefined && written.sessions.s1 !== undefined && written.sessions.s1.stats !== undefined) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(written.version, 3, 'the rollup is rewritten at the current format version');
+    assert.ok(written.sessions.s1.stats !== undefined, 'with its counters');
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
 test('a later sample of the same attempt replaces the earlier one', () => {
   const folded = foldSession([
     { type: 'turn/start', time: 1, data: { turn: 3 } },

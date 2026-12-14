@@ -1208,6 +1208,54 @@ test('efficiency divides only the days that can be divided', () => {
 });
 
 /**
+ * A day that has not started yet must say so.
+ *
+ * The card opens on today, so the first thing many users see is a morning with nothing in
+ * it. That state has to be a sentence, not four frames of zeroes or, worse, a claim that
+ * "today is still growing" about a number that does not exist.
+ */
+test('an empty today explains itself instead of showing zeros', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const today = __test.dayKeyOf(new Date());
+  const older = __test.dayKeyOf(__test.addDays(new Date(), -2));
+  const model = __test.prepare({
+    generatedAt: 0,
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [100, 0, 0, 0] }],
+    days: [{ d: older, b: [100, 0, 0, 0], m: [[0, 100, 0, 0, 0]], s: { turns: 1, steps: 2, toolMs: 1000, llmMs: 1000, open: 0 } }],
+    range: { first: older, last: older },
+  });
+  const tree = __test.components.EfficiencySection({
+    t, model, metric: 'all', preset: 'today', onPreset: () => {},
+    rangeOptions: [{ value: 'today', label: t('rangeToday') }, { value: '7', label: t('range7') }],
+  });
+  const texts = [];
+  const walk = (node) => {
+    if (node === null || node === undefined) return;
+    if (typeof node === 'string') { texts.push(node); return; }
+    if (Array.isArray(node)) { for (const child of node) walk(child); return; }
+    walk(node.children);
+  };
+  walk(tree);
+  const joined = texts.join(' | ');
+  assert.ok(joined.includes(t('effNoTurnsToday')), 'the day says it has nothing yet, saw ' + joined);
+  assert.ok(!joined.includes(t('effGrowing')), 'and does not claim to be growing');
+  assert.equal(classCount([tree], 'dts-eff-box'), 0, 'no frames of zeroes');
+  assert.equal(classCount([tree], 'dts-bar-block'), 0, 'no empty bars');
+  let dayRows = 0;
+  const countRows = (node) => {
+    if (node === null || node === undefined) return;
+    if (Array.isArray(node)) { for (const child of node) countRows(child); return; }
+    if (node.props !== undefined && node.props !== null && node.props.className === 'dts-eff-day') dayRows += 1;
+    countRows(node.children);
+  };
+  countRows(tree);
+  assert.equal(dayRows, 1, 'the detail still lists the day, once');
+  assert.ok(joined.includes('\u2014'), 'and its figures are dashes, not zeroes');
+});
+
+/**
  * The card is its own section, between the two that predate it, and one switch removes it
  * without touching either of them.
  */
@@ -1243,7 +1291,7 @@ test('the efficiency card is a section of its own, and switches off alone', () =
   assert.ok(isSection(children[strip - 1]), 'the block before it is the daily section');
   assert.ok(children.slice(strip + 1).some(isSection), 'and the model section follows it');
   assert.equal(children[strip].props.rangeOptions[0].value, 'today', 'the card offers today as its first range');
-  assert.equal(children[strip].props.preset, '7', 'and starts on the week');
+  assert.equal(children[strip].props.preset, 'today', 'and opens on today');
 
   const hidden = body(__test.createPanel({}, { translate: t, subscribeLocale: () => () => {}, showEfficiency: false })());
   assert.equal(flatten(hidden, []).filter((node) => node.type === __test.components.EfficiencySection).length, 0, 'the switch removes exactly that card');

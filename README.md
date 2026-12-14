@@ -264,8 +264,8 @@ below follows from that.
 * **The platform's totals are read through its supported read face.** 0.3.0 replaced
 * **An efficiency card answers "was that work worth it?"** Each day carries its turn and
     step counts and its model/tool wall time, folded from the same log read that produced
-    its tokens. The card is its own settings section, with its own range — today, 7 days,
-    30, 90, this year, or everything — and shows four framed figures (usage per turn in the
+    its tokens. The card is its own settings section, with its own range, opening on today — 7 days,
+    30, 90, this year, or everything also selectable — and shows four framed figures (usage per turn in the
     selected caliber, time per turn, tool share, steps per turn), two composition bars
     (model vs tools; cache read vs uncached input vs output) and a folded per-day table.
     It is between the daily and the model sections on purpose: it is about neither alone.

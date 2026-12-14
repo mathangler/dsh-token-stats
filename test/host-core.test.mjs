@@ -195,10 +195,10 @@ test('a rollup written before the counters existed is re-read, not trusted', asy
     let written = {};
     for (let i = 0; i < 80; i += 1) {
       written = JSON.parse(await readFile(cachePath, 'utf8'));
-      if (written.version === 3 && written.sessions !== undefined && written.sessions.s1 !== undefined && written.sessions.s1.stats !== undefined) break;
+      if (written.version === 4 && written.sessions !== undefined && written.sessions.s1 !== undefined && written.sessions.s1.stats !== undefined) break;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    assert.equal(written.version, 3, 'the rollup is rewritten at the current format version');
+    assert.equal(written.version, 4, 'the rollup is rewritten at the current format version');
     assert.ok(written.sessions.s1.stats !== undefined, 'with its counters');
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });

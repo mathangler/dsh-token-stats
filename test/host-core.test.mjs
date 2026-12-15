@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   createHandlers,
+  createFolder,
   foldSession,
   buildPayload,
   metricValue,
@@ -81,6 +82,31 @@ test('a fold counts turns, steps and wall time on their days', () => {
     { type: 'turn/end', time: at + 4000, data: { turn: 1 } },
   ], { dayKey: () => DAY });
   assert.deepEqual(folded.stats[DAY], { turns: 1, steps: 1, toolMs: 2000, llmMs: 1000, open: 0 });
+});
+
+/**
+ * A folder fed in slices answers exactly like one pass over the whole log, and finishing
+ * it twice gives the same answer: a live session is finished after every scan, so the
+ * turn counts must be rebuilt from the accumulated state, never added twice.
+ */
+test('a folder fed in slices matches one pass, and finishing twice is stable', () => {
+  const at = 1789000000000;
+  const events = [
+    { type: 'turn/start', time: at, data: { turn: 1 } },
+    { type: 'step/start', time: at, data: { step: 1 } },
+    assistant(at + 1000, 1, 1, 'prov', 'mod', usage(10, 4, 0, 0)),
+    { type: 'tool/call', time: at + 1100, data: { callId: 'c1' } },
+    { type: 'tool/result', time: at + 2100, data: { callId: 'c1' } },
+    { type: 'step/end', time: at + 2200, data: { turn: 1, step: 1 } },
+    { type: 'turn/end', time: at + 2200, data: { turn: 1 } },
+  ];
+  const onePass = foldSession(events, { dayKey: () => DAY });
+  const folder = createFolder({ dayKey: () => DAY });
+  folder.add(events.slice(0, 3));
+  folder.add(events.slice(3));
+  const sliced = folder.finish(undefined);
+  assert.deepEqual(sliced, onePass, 'two slices equal one pass');
+  assert.deepEqual(folder.finish(undefined), onePass, 'finishing again double counts nothing');
 });
 
 /**
@@ -1645,6 +1671,83 @@ function observingQuery(sessions) {
   return query;
 }
 
+/**
+ * A query stub whose live observations expose `data.readEvents`, the read face that
+ * replaced the deprecated `events` array. `calls` records every (fromSeq) asked for.
+ *
+ * @param sessions - in-memory session table.
+ * @returns the stub, with the read log in `calls`.
+ */
+function incrementalQuery(sessions) {
+  const query = stubQuery(sessions);
+  const calls = [];
+  query.calls = calls;
+  query.observeSession = async (id) => {
+    const session = sessions.find((entry) => entry.header.id === id);
+    if (session === undefined) throw new Error('unknown session');
+    const events = session.events;
+    const observation = {
+      source: 'live',
+      header: session.header,
+      inheritedEventCount: session.inheritedEventCount,
+      cursor: events.length === 0 ? -1 : events.length - 1,
+      data: {
+        readEvents: async (fromSeq, toSeqExclusive) => {
+          calls.push([fromSeq === undefined ? 0 : fromSeq, toSeqExclusive === undefined ? null : toSeqExclusive]);
+          const start = fromSeq === undefined ? 0 : fromSeq;
+          return events.slice(start, toSeqExclusive === undefined ? events.length : toSeqExclusive);
+        },
+      },
+      [Symbol.dispose]() {},
+    };
+    // The deprecated array must not be touched on this path: reading it would both
+    // break the deprecation contract and defeat the point of the incremental read.
+    Object.defineProperty(observation, 'events', {
+      get() { throw new Error('the deprecated events array was read'); },
+    });
+    return observation;
+  };
+  return query;
+}
+
+/**
+ * A live session that takes one more step hands the folder only the new events, and the
+ * totals still come out right.
+ */
+test('a live session folds only the events it has not seen yet', async () => {
+  const at = 1789000000000;
+  const events = [
+    { type: 'turn/start', time: at, data: { turn: 1 } },
+    { type: 'step/start', time: at, data: { step: 1 } },
+    assistant(at + 1000, 1, 1, 'prov', 'mod', usage(10, 4, 0, 0)),
+    { type: 'step/end', time: at + 1500, data: { turn: 1, step: 1 } },
+  ];
+  const session = { header: { id: 'live1', isSeeded: false }, inheritedEventCount: 0, events, live: true };
+  const query = incrementalQuery([session]);
+  const handlers = createHandlers({ get: () => undefined }, { sessionQuery: query, cachePath: null, aggregateTtlMs: 0 });
+  const first = await settled(handlers, { force: true });
+  assert.deepEqual(query.calls[0], [0, null], 'the first read takes the whole own slice');
+  assert.deepEqual(first.models[0].buckets, [10, 4, 0, 0]);
+  assert.equal(first.days[0].s.turns, 1, 'the turn that closed step 1 counts');
+  assert.equal(first.days[0].s.steps, 1);
+  assert.equal(first.days[0].s.open, 1, 'and it is still running');
+
+  events.push(
+    { type: 'step/start', time: at + 2000, data: { step: 2 } },
+    assistant(at + 3000, 1, 2, 'prov', 'mod', usage(5, 1, 0, 0)),
+    { type: 'step/end', time: at + 3500, data: { turn: 1, step: 2 } },
+    { type: 'turn/end', time: at + 3600, data: { turn: 1 } },
+  );
+  query.calls.length = 0;
+  const second = await settled(handlers, { force: true });
+  assert.deepEqual(query.calls, [[4, null]], 'only the new events after the last folded seq are read');
+  assert.deepEqual(second.models[0].buckets, [15, 5, 0, 0], 'and the fold adds them to what it had');
+  assert.equal(second.days[0].s.turns, 1, 'the turn is counted once it closed a step');
+  assert.equal(second.days[0].s.steps, 2);
+  assert.equal(second.days[0].s.open, 0, 'and it is closed now');
+  handlers.stop();
+});
+
 /** Sum the wire payload's day rows into four buckets. */
 function totalOfWireDays(days) {
   const total = [0, 0, 0, 0];
@@ -1939,6 +2042,61 @@ test('a failing llm service degrades to raw model ids', async () => {
   const handlers = createHandlers(ctx, { sessionQuery: query, cachePath: null, aggregateTtlMs: 0 });
   const payload = await settled(handlers);
   assert.equal(payload.models[0].name, 'm');
+});
+
+/**
+ * Names decorate the model rows; the numbers must not wait for them. A provider whose
+ * `listModels` never answers would otherwise hold the scan open forever.
+ */
+test('a hanging llm lookup is abandoned and the raw model id is used', async () => {
+  const query = stubQuery([{ header: { id: 's1', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) }]);
+  const ctx = { get: (name) => (name === 'llm' ? { listModels: () => new Promise(() => {}) } : undefined) };
+  const handlers = createHandlers(ctx, { sessionQuery: query, cachePath: null, aggregateTtlMs: 0, namesTimeoutMs: 60 });
+  const started = Date.now();
+  await handlers.summary({});
+  // `settled` waits on setImmediate ticks; a timer-based timeout needs the event loop's
+  // timer phase to pass, so this test polls on a real clock instead.
+  let payload = null;
+  for (let i = 0; i < 100 && payload === null; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const value = await handlers.summary({});
+    if (value.warming !== true) payload = value;
+  }
+  assert.ok(payload !== null, 'the scan must finish rather than wait for the provider');
+  assert.ok(Date.now() - started < 2000, 'and quickly');
+  assert.equal(payload.models[0].name, 'm', 'the raw id is used until a name is known');
+  handlers.stop();
+});
+
+/**
+ * An unchanged rollup is not rewritten: the file keeps its `savedAt` across a scan that
+ * changed nothing.
+ */
+test('a scan that changes nothing does not rewrite the rollup', async () => {
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  try {
+    const session = { header: { id: 's1', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) };
+    const query = stubQuery([session]);
+    const handlers = createHandlers({ get: () => undefined }, { sessionQuery: query, cachePath, aggregateTtlMs: 0 });
+    await settled(handlers, { force: true });
+    let first;
+    for (let i = 0; i < 80; i += 1) {
+      try { first = JSON.parse(await readFile(cachePath, 'utf8')); break; } catch (e) { await new Promise((r) => setTimeout(r, 25)); }
+    }
+    assert.ok(typeof first.savedAt === 'number', 'the first scan writes');
+    // A second scan over the same, unchanged store.
+    await new Promise((r) => setTimeout(r, 60));
+    await settled(handlers, { force: true });
+    await new Promise((r) => setTimeout(r, 80));
+    const second = JSON.parse(await readFile(cachePath, 'utf8'));
+    assert.equal(second.savedAt, first.savedAt, 'an unchanged snapshot skips the write');
+    handlers.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
 });
 
 test('a composition without sessionQuery fails with a business error', async () => {

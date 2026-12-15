@@ -1414,6 +1414,30 @@ test('the detail table lists the newest days of the period, and says so', () => 
   assert.ok(texts.join(' | ').includes(t('effDetailWindow').replace('{n}', '14')), 'and the preview is stated');
 });
 
+/**
+ * The refresh paths, pinned on the source (the shim cannot run effects): a push frame
+ * asks for the fresh answer, not for another scan; the timer is a minute-long backstop
+ * that also only reads; and a reconnect asks once.
+ */
+test('a push frame reads the fresh answer instead of forcing another scan', () => {
+  assert.match(source, /const AUTO_REFRESH_MS = 60000;/, 'the backstop tick is a minute');
+  assert.ok(source.includes("addEventListener('changed', onChanged)"), 'the changed handler is attached');
+  const changedAt = source.indexOf('const onChanged = () => {');
+  assert.ok(changedAt > 0, 'the changed handler exists');
+  const changed = source.slice(changedAt, changedAt + 240);
+  assert.ok(changed.includes('load(false, 0, true)'), 'the changed handler reads without forcing, saw ' + changed.replace(/\s+/g, ' '));
+  assert.ok(!changed.includes('load(true'), 'and never forces a scan');
+  const tickAt = source.indexOf('const tick = () => {');
+  assert.ok(tickAt > 0, 'the backstop tick exists');
+  const tick = source.slice(tickAt, tickAt + 160);
+  assert.ok(tick.includes('load(false, 0, true)'), 'the tick reads without forcing');
+  assert.ok(source.includes("addEventListener('open', onOpen)"), 'a reconnect asks once on open');
+  const openAt = source.indexOf('const onOpen = () => {');
+  assert.ok(openAt > 0, 'the open handler exists');
+  const open = source.slice(openAt, openAt + 240);
+  assert.ok(open.includes('load(false, 0, true)'), 'and that read does not force either');
+});
+
 test('durations read in the unit a person would use', () => {
   const { __test } = loadClient().mod;
   assert.equal(__test.formatDuration(42_000), '42s');

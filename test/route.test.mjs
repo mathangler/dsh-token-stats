@@ -294,6 +294,43 @@ test('the events endpoint answers as a stream, not as a body', async () => {
 });
 
 /**
+ * A settlement with no panel attached must not start a scan: the host keeps listening,
+ * but scanning for an audience of zero is pure waste. Once a stream is open, the same
+ * settlement does scan and is broadcast.
+ */
+test('a settlement with no panel attached starts no scan', async () => {
+  let listener = null;
+  const projections = { onChanged: (fn) => { listener = fn; return () => { listener = null; }; } };
+  let listings = 0;
+  const sessionQuery = {
+    listSessions: async () => { listings += 1; return []; },
+    readSession: async () => ({ session: {}, inheritedEventCount: 0, events: [] }),
+  };
+  const mounted = mount({ sessionQuery, cachePath: null, aggregateTtlMs: 0 }, { projections });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const before = listings;
+  listener({}, 'tokenUsage', {}, 1);
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  assert.equal(listings, before, 'no panel is attached, so the settlement must not scan');
+
+  // Attach one panel to the push channel.
+  const frames = [];
+  const res = {
+    statusCode: 0,
+    headers: {},
+    writeHead(status, headers) { this.statusCode = status; this.headers = headers; },
+    write(frame) { frames.push(String(frame)); },
+    end() {},
+  };
+  await mounted.route.handler({ method: 'GET', url: CHANNEL + '/events', headers: {}, on: () => {} }, res);
+  listener({}, 'tokenUsage', {}, 2);
+  await new Promise((resolve) => setTimeout(resolve, 1300));
+  assert.ok(listings > before, 'with a panel attached the settlement scans');
+  assert.ok(frames.some((frame) => frame.startsWith('event: changed')), 'and the panel is told');
+  mounted.dispose();
+});
+
+/**
  * The change feed is what makes a press unnecessary: when the platform records usage,
  * the host scans once and every open panel hears about it. A change to any other
  * projection unit must not wake the panel — `contextPressure` moves constantly and has

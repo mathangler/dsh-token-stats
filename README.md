@@ -263,6 +263,17 @@ below follows from that.
   not mention it reads the platform's row and parks that amount. No log is opened.
 * **The platform's totals are read through its supported read face.** 0.3.0 replaced
 * **An efficiency card answers "was that work worth it?"** Each day carries its turn and
+* **A scan costs what changed, not what exists.** A live session is folded incrementally:
+  the host keeps one fold state per session and feeds it only the events after the last
+  seq it saw (`observation.data.readEvents`), instead of re-folding the whole log each
+  time a message settles. A push frame is read as "look again", not "scan again" — the
+  host has already scanned before it broadcasts — and a settlement with no panel attached
+  starts no scan at all. The 60-second tick is a backstop that also only reads, and a
+  reconnect asks once so a dropped stream heals. Model display names may hold a scan for
+  at most 1.5 s, and an unchanged rollup is not rewritten. The live path also avoids the
+  `observation.events` array that 0.3.0-rc.2 marks deprecated, falling back to it only
+  on a harness without `data.readEvents`.
+* **An efficiency card answers "was that work worth it?"** Each day carries its turn and
     step counts and its model/tool wall time, folded from the same log read that produced
     its tokens. The card is its own settings section, with its own range, opening on today — 7 days,
     30, 90, this year, or everything also selectable — and shows four framed figures (usage per turn in the

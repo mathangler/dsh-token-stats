@@ -2400,3 +2400,65 @@ test('a failed store listing never starts a deletion countdown', async () => {
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
   }
 });
+
+/**
+ * A live session first folded before its first usage sample has an empty day table.
+ * A later scan that has to defer it must not carry that empty placement onto the new
+ * platform row: the seq then matches, so the cheap exit trusts the entry forever and
+ * the whole total is invisible. Measured on a real profile: one subagent session
+ * carried 10.7M tokens that way.
+ */
+test('a deferral never freezes an empty pre-usage fold onto a later platform total', async () => {
+  const T = 1789000000000;
+  const early = [
+    { type: 'turn/start', time: T, data: { turn: 1 } },
+    { type: 'step/start', time: T, data: { step: 1 } },
+  ];
+  const sub = { header: { id: 'sub', isSeeded: false, version: 4, createdAt: T }, live: true, inheritedEventCount: 0, events: early };
+  const slow = { header: { id: 'slow', isSeeded: false, version: 4, createdAt: T }, inheritedEventCount: 0, events: sessionEvents('m', usage(10, 2, 0, 0), T) };
+  const sessions = [sub];
+  const query = observingQuery(sessions);
+  const totals = {
+    sub: { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    slow: { uncachedInputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  };
+  const seqOf = { sub: 10, slow: 2 };
+  let asked = 'sub';
+  const projectionCache = {
+    recordFor: (id) => {
+      asked = id;
+      return { identity: { formatVersion: 4 }, rows: { tokenUsage: { ver: 2, seq: seqOf[id], val: { totals: {}, last: null } } } };
+    },
+  };
+  const projections = { viewCheckpoint: () => ({ tokenUsage: totals[asked] }) };
+  // One decode per scan: enough for the first scan (the live session is observed, not
+  // decoded) but the new cold session uses it up before the subagent is reached.
+  const handlers = createHandlers(
+    { get: () => undefined },
+    { sessionQuery: query, sessionProjectionCache: projectionCache, sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000, maxDecodesPerScan: 1 },
+  );
+  const first = await settled(handlers);
+  assert.equal(first.scope.read, 1, 'the live subagent is read on the first scan, before it has billed anything');
+  assert.equal(first.scope.deferred, 0);
+  assert.deepEqual(totalOfWireDays(first.days), [0, 0, 0, 0], 'no usage yet');
+
+  // The subagent starts billing and a new cold session shows up in the same round. The
+  // cold session sorts first and its single decode uses up this scan's budget, so the
+  // subagent — whose split is now stale — is deferred to a later round.
+  sub.events = sessionEvents('m', usage(100, 20, 1000, 0), T);
+  sessions.push(slow);
+  totals.sub = { uncachedInputTokens: 100, outputTokens: 20, cacheReadTokens: 1000, cacheWriteTokens: 0 };
+  seqOf.sub = 11;
+  const second = await settled(handlers, { force: true });
+  assert.equal(second.scope.deferred, 1, 'the budget defers the subagent');
+  assert.deepEqual(totalOfWireDays(second.days), [110, 22, 1000, 0], 'its deferred total is still the platform total, not zero');
+  assert.ok(second.models.some((entry) => entry.key === UNKNOWN_MODEL_KEY), 'and it is parked as a placeholder, not claimed as placed');
+
+  // The next round has budget again: the placeholder is replaced by the real split.
+  const third = await settled(handlers, { force: true });
+  assert.equal(third.scope.deferred, 0);
+  assert.ok(third.scope.read >= 1, 'the subagent is read once the budget allows');
+  assert.deepEqual(totalOfWireDays(third.days), [110, 22, 1000, 0], 'the total is exact throughout');
+  assert.ok(!third.models.some((entry) => entry.key === UNKNOWN_MODEL_KEY), 'and the split is attributed to its model');
+  assert.deepEqual(third.models.find((entry) => entry.key === 'prov/m').buckets, [110, 22, 1000, 0]);
+});

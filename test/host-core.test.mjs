@@ -221,10 +221,10 @@ test('a rollup written before the counters existed is re-read, not trusted', asy
     let written = {};
     for (let i = 0; i < 80; i += 1) {
       written = JSON.parse(await readFile(cachePath, 'utf8'));
-      if (written.version === 4 && written.sessions !== undefined && written.sessions.s1 !== undefined && written.sessions.s1.stats !== undefined) break;
+      if (written.version === 5 && written.sessions !== undefined && written.sessions.s1 !== undefined && written.sessions.s1.stats !== undefined) break;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    assert.equal(written.version, 4, 'the rollup is rewritten at the current format version');
+    assert.equal(written.version, 5, 'the rollup is rewritten at the current format version');
     assert.ok(written.sessions.s1.stats !== undefined, 'with its counters');
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
@@ -2204,4 +2204,199 @@ test('the fold reproduces the platform deriver on every derivable real turn', as
   assert.ok(derivable > 0, 'the comparison loop must have executed at least one comparison');
   assert.equal(totalExact, totalChecked, 'provider totals must equal input + output + cacheRead + cacheWrite');
   t.diagnostic('turns=' + turns + ' derivable=' + derivable + ' undefined(compaction)=' + undefinedTurns + ' threw=' + threw + ' totalsExact=' + totalExact);
+});
+
+/**
+ * Deleted sessions are merged into one aggregate only after the grace period and only
+ * when a store listing said they are really gone. The numbers must not move; the
+ * footnote count must not move; and a session restored from a backup must be taken
+ * back out without being counted twice.
+ */
+test('a deleted session is merged after the grace period, and a restored one is taken back out', async () => {
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  const readRollup = async (predicate) => {
+    let parsed = null;
+    for (let i = 0; i < 80; i += 1) {
+      try {
+        parsed = JSON.parse(await readFile(cachePath, 'utf8'));
+        if (predicate(parsed)) return parsed;
+      } catch (e) { /* not written yet */ }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return parsed;
+  };
+  try {
+    const kept = { header: { id: 'kept', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(10, 2, 0, 0), 1789000000000) };
+    const gone = { header: { id: 'gone', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('o', usage(100, 50, 7, 3), 1789000000000) };
+    const sessions = [kept, gone];
+    let store = [kept.header, gone.header];
+    const query = stubQuery(sessions);
+    const persistence = { list: async () => store.map((header) => ({ header })) };
+    const options = {
+      sessionQuery: query,
+      sessionPersistence: persistence,
+      sessionProjectionCache: {},
+      sessionProjections: {},
+      cachePath,
+      // A TTL of 0 would make every poll below start another scan, so polling for
+      aggregateTtlMs: 60_000,
+      deletedGraceMs: 40,
+      // Re-list the store on every scan here; production does it every five minutes.
+      backfillIntervalMs: 0,
+    };
+    const handlers = createHandlers({ get: () => undefined }, options);
+    // settled trusts the very first answer when it is not marked scanning; a press can
+    // land while the previous scan is only just settling. Poll for the new aggregate by
+    // its generatedAt instead, which is what the panel itself follows.
+    const scan = async (previous) => {
+      // Let the previous scan finish settling before pressing again: a press that lands
+      // in that gap joins the finished promise and is answered from the old aggregate.
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      await handlers.summary({ force: true });
+      for (let i = 0; i < 400; i += 1) {
+        const value = await handlers.summary({});
+        if (value.warming !== true && value.scanning !== true && (previous === undefined || value.generatedAt !== previous.generatedAt)) return value;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error('scan did not land');
+    };
+    const original = await scan();
+    assert.equal(original.scope.retired, 0);
+    const originalDays = original.days;
+    const originalModels = original.models;
+    assert.deepEqual(totalOfWireDays(originalDays), [110, 52, 7, 3]);
+
+    // Deleted: gone from the listing and from the store. The first scan only starts the
+    // countdown, and the row stays exactly where it was.
+    sessions.length = 0; sessions.push(kept); store = [kept.header];
+    const first = await scan(original);
+    assert.equal(first.scope.retired, 1, 'still reported as a retained session');
+    assert.deepEqual(totalOfWireDays(first.days), [110, 52, 7, 3], 'a deleted session keeps counting');
+    assert.deepEqual(first.days, originalDays, 'the heatmap did not move');
+    const marked = await readRollup((parsed) => parsed.sessions !== undefined && parsed.sessions.gone !== undefined && typeof parsed.sessions.gone.missingSince === 'number');
+    assert.ok(marked !== null && marked.sessions.gone !== undefined, 'the row is kept with its countdown');
+    assert.equal(marked.deleted.tombs.gone, undefined, 'nothing is merged while the grace period runs');
+
+    // Still inside the grace period: a second scan must not merge it yet.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const inside = await scan(first);
+    assert.equal(inside.scope.retired, 1);
+    assert.deepEqual(inside.days, originalDays);
+
+    // Past the grace period: merged into the aggregate, and not a token moved.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const merged = await scan(inside);
+    assert.equal(merged.scope.retired, 1, 'the footnote still counts the deleted session');
+    assert.deepEqual(merged.days, originalDays, 'the daily history is identical, not approximately so');
+    assert.deepEqual(merged.models, originalModels, 'and so is the per-model view');
+    const compacted = await readRollup((parsed) => parsed.deleted !== undefined && parsed.deleted.tombs.gone !== undefined);
+    assert.equal(compacted.sessions.gone, undefined, 'the per-session row is gone');
+    assert.deepEqual(compacted.deleted.tombs.gone, [100, 50, 7, 3], 'its totals travel with the tombstone');
+    assert.deepEqual(compacted.deleted.days, { [localDayKey(1789000000000)]: { 'prov/o': [100, 50, 7, 3] } }, 'the aggregate keeps the day buckets');
+
+    // A new handler (a restarted host) reads the aggregate back and shows the same thing.
+    const reloadedHandlers = createHandlers({ get: () => undefined }, options);
+    const reloaded = await settled(reloadedHandlers, { force: true });
+    assert.deepEqual(reloaded.days, originalDays, 'the aggregate survives a restart');
+    assert.equal(reloaded.scope.retired, 1);
+    reloadedHandlers.stop();
+
+    // Restored from a backup: listed again. Its old total leaves the aggregate before
+    // the fresh read, so it is counted once — not zero times, not twice.
+    sessions.push(gone); store = [kept.header, gone.header];
+    const restored = await scan(merged);
+    assert.equal(restored.scope.retired, 0, 'no longer deleted');
+    assert.deepEqual(restored.days, originalDays, 'restoring a deleted session does not double-count it');
+    assert.deepEqual(restored.models, originalModels);
+    const afterRestore = await readRollup((parsed) => parsed.deleted !== undefined && parsed.deleted.tombs.gone === undefined && parsed.sessions.gone !== undefined);
+    assert.deepEqual(afterRestore.deleted.tombs, {}, 'the tombstone is dropped');
+    assert.deepEqual(afterRestore.deleted.days, {}, 'and nothing remains in the aggregate');
+    handlers.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+/** An archived session (in the store, not in the listing) is never merged: it is reversible. */
+test('an archived session stays a row of its own, even after the grace period', async () => {
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  try {
+    const archived = { header: { id: 'arch', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(30, 6, 0, 0), 1789000000000) };
+    const sessions = [archived];
+    const query = stubQuery(sessions);
+    const persistence = { list: async () => [{ header: archived.header }] };
+    const options = {
+      sessionQuery: query,
+      sessionPersistence: persistence,
+      sessionProjectionCache: {},
+      sessionProjections: {},
+      cachePath,
+      aggregateTtlMs: 0,
+      deletedGraceMs: 20,
+    };
+    const handlers = createHandlers({ get: () => undefined }, options);
+    const original = await settled(handlers, { force: true });
+    assert.deepEqual(totalOfWireDays(original.days), [30, 6, 0, 0]);
+
+    // Leaves the listing but stays in the store: archived.
+    sessions.length = 0;
+    await settled(handlers, { force: true });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const still = await settled(handlers, { force: true });
+    assert.equal(still.scope.retired, 1, 'kept and counted as a retained session');
+    assert.deepEqual(still.days, original.days, 'the numbers are unchanged');
+    const file = JSON.parse(await readFile(cachePath, 'utf8'));
+    assert.ok(file.sessions.arch !== undefined, 'the per-session row is still there');
+    assert.equal(file.sessions.arch.missingSince, undefined, 'and no deletion countdown is running');
+    assert.deepEqual(file.deleted.tombs, {}, 'nothing was merged');
+    handlers.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+/** A store listing that failed is not evidence of absence: nothing merges, no countdown starts. */
+test('a failed store listing never starts a deletion countdown', async () => {
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  try {
+    const kept = { header: { id: 'kept', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(10, 2, 0, 0), 1789000000000) };
+    const gone = { header: { id: 'gone', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('o', usage(100, 50, 0, 0), 1789000000000) };
+    const sessions = [kept, gone];
+    const query = stubQuery(sessions);
+    const persistence = { list: async () => { throw new Error('store is not answering'); } };
+    const options = {
+      sessionQuery: query,
+      sessionPersistence: persistence,
+      sessionProjectionCache: {},
+      sessionProjections: {},
+      cachePath,
+      aggregateTtlMs: 0,
+      deletedGraceMs: 20,
+    };
+    const handlers = createHandlers({ get: () => undefined }, options);
+    await settled(handlers, { force: true });
+    // Disappears from the listing while the store cannot be listed.
+    sessions.length = 1;
+    await settled(handlers, { force: true });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const still = await settled(handlers, { force: true });
+    assert.equal(still.scope.retired, 1, 'the session is retained');
+    assert.deepEqual(totalOfWireDays(still.days), [110, 52, 0, 0], 'and still counted');
+    const file = JSON.parse(await readFile(cachePath, 'utf8'));
+    assert.ok(file.sessions.gone !== undefined, 'the row is untouched');
+    assert.equal(file.sessions.gone.missingSince, undefined, 'and no countdown started without evidence');
+    assert.deepEqual(file.deleted.tombs, {}, 'nothing was merged');
+    handlers.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
 });

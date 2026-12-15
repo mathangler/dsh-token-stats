@@ -129,6 +129,16 @@ why the fold is message-level.
   old history is cleaned up would be worse than useless. The footnote reports how
   many such sessions are retained. Set `retainSessions: false` to count listed
   logs only, in which case the totals do decrease when sessions are removed.
+  **Archived** sessions (still in the session store, i.e. `persistence.list()`) stay
+  ordinary per-session rows because archiving is reversible. Only sessions
+  **confirmed deleted** — in neither the listing nor the store — are merged, after
+  24 hours of continuous absence, into one aggregate by adding their day × model
+  buckets cell by cell: totals, the heatmap, per-model slices and the efficiency
+  card are unchanged to the token. Each merged session leaves a tombstone (id and
+  its four totals): if it reappears (restored from a backup) its old total is taken
+  back out proportionally before it is read normally, so it is never counted twice.
+  A scan whose store listing failed neither merges anything nor starts the
+  24-hour countdown.
 * **Skipped sessions stay visible.** A log the read path refuses is counted and
   reported with its reason in the footnote's tooltip, because a skipped session
   shrinks every total.

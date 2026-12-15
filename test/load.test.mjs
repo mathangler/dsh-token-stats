@@ -1414,8 +1414,22 @@ test('the detail table lists the newest days of the period, and says so', () => 
   assert.ok(texts.join(' | ').includes(t('effDetailWindow').replace('{n}', '14')), 'and the preview is stated');
 });
 
-/**
- * The refresh paths, pinned on the source (the shim cannot run effects): a push frame
+  /**
+   * Header and numbers in the efficiency detail table must sit at the same end of their
+   * column. `.dts-eff-table th{text-align:left}` (one class + one element) beat a bare
+   * `.dts-eff-num{text-align:right}` (one class), so every numeric header rendered at
+   * the left edge of its column while the numbers rendered at the right edge — the
+   * column boxes were equal, the text inside them was not. The selector must stay
+   * scoped to the table so it wins the cascade.
+   */
+  test('numeric table headers align with their numbers', () => {
+    assert.ok(source.includes('.dts-eff-table .dts-eff-num{text-align:right}'), 'the numeric rule is scoped to the table so it beats the th rule');
+    assert.ok(!/['"]\.dts-eff-num\{/.test(source), 'no bare one-class rule that loses to `.dts-eff-table th`');
+    assert.ok(source.includes('.dts-eff-table th{font-weight:400;text-align:left'), 'the first column header is still left-aligned');
+  });
+
+  /**
+   * The refresh paths, pinned on the source (the shim cannot run effects): a push frame
  * asks for the fresh answer, not for another scan; the timer is a minute-long backstop
  * that also only reads; and a reconnect asks once.
  */

@@ -905,7 +905,7 @@ test('pure helpers behave as the charts rely on them', () => {
   }
   // The regression that killed the logarithmic scale: on real data the two
   // busiest days were 111M and 265M — a 153M gap — and log put them 0.07 apart,
-  // which is invisible. A power law keeps that separation.
+  // which is invisible. The power law keeps that separation.
   const second = __test.intensityOf(111570000, max);
   assert.ok(1 - second > 0.2, 'a day 2.4x smaller than the peak must be clearly lighter, saw ' + (1 - second).toFixed(3));
   // ...while ordinary days still differ from each other, which pure linear
@@ -913,7 +913,67 @@ test('pure helpers behave as the charts rely on them', () => {
   const ordinaryLow = __test.intensityOf(14960000, max);
   const ordinaryHigh = __test.intensityOf(25890000, max);
   assert.ok(ordinaryHigh - ordinaryLow > 0.05, 'ordinary days must stay distinguishable, saw ' + (ordinaryHigh - ordinaryLow).toFixed(3));
-  assert.ok(ordinaryLow > 0.15, 'a day with usage must never look empty');
+  // The old curve's 0.15 floor is gone: tiny usage fades toward the surface, so
+  // the low end is a faint wash instead of a guaranteed blue block.
+  assert.ok(__test.intensityOf(1, 1e12) < 0.001, 'tiny usage must fade toward the background, not hit a floor');
+});
+
+test('the fused heat scale is pale at the low end and keeps the busy range wide', () => {
+  const { __test } = loadClient().mod;
+  const peak = 914093599;
+  // Real data: 525k against a 914M peak. The old floor-0.15 curve painted 0.18
+  // opacity here; the fused scale puts it at 7.3%, a barely-there wash.
+  const quiet = __test.intensityOf(524963, peak);
+  assert.ok(Math.abs(quiet - 0.0734) < 0.001, '525k should sit at 7.3% depth, saw ' + quiet.toFixed(4));
+  assert.ok(quiet < 0.08, 'the low end must be much paler than the old 0.18 floor');
+  // The busy range keeps the old power curve's wide spread: 100M -> 250M -> 520M -> peak.
+  const oneHundred = __test.intensityOf(100000000, peak);
+  const twoFifty = __test.intensityOf(250000000, peak);
+  const fiveTwenty = __test.intensityOf(520000000, peak);
+  assert.ok(Math.abs(oneHundred - 0.4610) < 0.001, '100M should sit at 46.1%, saw ' + oneHundred.toFixed(4));
+  assert.ok(twoFifty - oneHundred > 0.15, '100M -> 250M must stay a wide step, saw ' + (twoFifty - oneHundred).toFixed(3));
+  assert.ok(fiveTwenty - twoFifty > 0.15, '250M -> 520M must stay a wide step, saw ' + (fiveTwenty - twoFifty).toFixed(3));
+  assert.ok(1 - fiveTwenty > 0.15, '520M -> peak must stay a wide step, saw ' + (1 - fiveTwenty).toFixed(3));
+  assert.ok(1 - oneHundred > 0.5, 'the last 9x of usage must own over half the colour ramp');
+  // Still a continuous monotone curve, no steps introduced.
+  let previous = 0;
+  for (let i = 1; i <= 200; i += 1) {
+    const current = __test.intensityOf((peak * i) / 200, peak);
+    assert.ok(current > previous, 'depth must rise strictly with usage at ' + i);
+    previous = current;
+  }
+});
+
+test('heat cells are painted with an OKLab blue-500 mix, not opacity', () => {
+  const loaded = loadClient();
+  const { __test } = loaded.mod;
+  const css = loaded.styleTags[0].textContent;
+  assert.ok(css.includes('.dts-cell-on{background:var(--dsw-static-blue-500);box-shadow:none}'),
+    'the fallback deep end must be the blue-500 token');
+  assert.ok(!css.includes('.dts-cell-on{background:var(--dsw-static-blue-400)'), 'the old blue-400 fallback must be gone');
+  assert.equal(__test.heatColor(0.5), 'color-mix(in oklab, var(--dsw-static-blue-500) 50.00%, var(--dsw-alias-bg-layer-2))');
+  assert.equal(__test.heatColor(1), 'color-mix(in oklab, var(--dsw-static-blue-500) 100.00%, var(--dsw-alias-bg-layer-2))');
+  assert.equal(__test.heatColor(2), __test.heatColor(1), 'depths above the anchor clamp to the deep end');
+
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const day = __test.dayKeyOf(new Date());
+  const payload = {
+    generatedAt: 0,
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/m', provider: 'p', model: 'm', name: 'M', buckets: [500000, 0, 0, 0] }],
+    days: [{ d: day, b: [500000, 0, 0, 0], m: [[0, 500000, 0, 0, 0]] }],
+    range: { first: day, last: day },
+  };
+  const model = __test.prepare(payload);
+  const tree = __test.components.Heatmap({ t, model, metric: 'all' });
+  const lit = collectAll(tree).filter((node) => typeof node.props.className === 'string'
+    && node.props.className.split(' ').includes('dts-cell-on'));
+  assert.equal(lit.length, 1, 'exactly the one active day is painted');
+  const style = lit[0].props.style;
+  assert.ok(style !== undefined && typeof style.background === 'string', 'the painted cell carries an inline background');
+  assert.ok(style.background.startsWith('color-mix(in oklab, var(--dsw-static-blue-500) '),
+    'depth must be an OKLab mix of blue-500 with the theme surface, saw ' + style.background);
+  assert.equal(style.opacity, undefined, 'depth must no longer ride on opacity');
 });
 
 test('prepare indexes the payload the way the charts read it', () => {

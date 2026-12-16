@@ -153,27 +153,46 @@ exactly on every turn the deriver can derive.
 
 ## Colour scale
 
-The heatmap anchors its ramp on the busiest day in view and maps usage through a
-power curve, `opacity = 0.15 + 0.85 * (value / max) ** 0.45`. Three candidates
-were measured on real data before choosing:
+The heatmap anchors its depth on the busiest day in the current page (18 weeks) for
+the selected metric, using a floorless power curve:
 
-| Day | Linear | Log | **Power 0.45** |
-|---|---|---|---|
-| 8,885 | 0.150 | 0.200 | 0.158 |
-| 14,963,448 | 0.198 | 0.777 | 0.383 |
-| 25,885,348 | 0.233 | 0.819 | 0.449 |
-| 111,566,640 | 0.508 | 0.933 | 0.726 |
-| 264,785,241 | 1.000 | 1.000 | 1.000 |
+`depth = min(1, day usage / busiest day in page) ** 0.35`
 
-* **Linear** makes ordinary days identical: 15M and 26M differ by 0.035.
-* **Logarithmic** makes busy days identical: 111M and 265M — a 153M gap — differ
-  by 0.067, i.e. invisible. It flattens exactly the region a heavy user reads.
-* **Power 0.45** keeps both apart: 0.274 between the two busiest days and 0.065
-  between the two ordinary ones.
+The old formula was `opacity = 0.15 + 0.85 * (value / max) ** 0.45`: its 0.15 floor
+made any day with usage visibly blue, and the 0.45 exponent packed ordinary days
+together. On real data (peak 914M):
 
-The exponent is the named constant `INTENSITY_GAMMA`; lower it for more contrast
-at the top, raise it for more at the bottom. One consequence is inherent to any
-single scale: an extreme outlier would push every other day toward the floor.
+| Day | Old | Now |
+|---|---|---|
+| 525k | 0.180 | 7.3% |
+| 1M | 0.189 | 9.2% |
+| 5.2M | 0.233 | 16.4% |
+| 10M | 0.261 | 20.6% |
+| 52M | 0.384 | 36.7% |
+| 100M | 0.464 | 46.1% |
+| 250M | 0.624 | 63.5% |
+| 520M | 0.809 | 82.1% |
+| 914M | 1.000 | 100% |
+
+* **Pale low end**: 525k is only 7.3% deep, 1M 9.2%, 5.2M 16.4% — small days are a
+  faint wash rather than a clear blue block, and zero usage stays uncoloured.
+* **Wide busy range**: 100M to 914M (9.1x) owns 46.1% -> 100% of the ramp, and each
+  sampled 2–2.5x step is at least 0.15 apart (46.1 -> 63.5 -> 82.1 -> 100); the old
+  curve's separation at the top is kept.
+* **Versus a soft log**: `asinh(value / 2M) / asinh(max / 2M)` also had a pale low
+  end, but put 100M at 67.5% and 520M at 91.7%, crowding 52M through 914M at the top
+  and leaving fewer levels for high usage, so it was not used.
+
+**The colour is not an opacity stack**: each cell is the unused-cell surface
+`--dsw-alias-bg-layer-2` mixed toward `--dsw-static-blue-500` (`rgb(59,130,246)`)
+linearly in OKLab according to depth (`color-mix(in oklab, …)`). Lightness steps are
+therefore even; the light theme mixes from white, the dark theme from its dark
+surface, and both end at `blue-500`.
+
+The exponent is the named constant `INTENSITY_EXPONENT` (0.35): lower it to push
+colour toward the low end, raise it to push colour toward the high end. One
+consequence is inherent to any ramp anchored on the busiest day in the page: an
+extreme outlier would push every other day toward the background.
 
 ## Performance and caching
 

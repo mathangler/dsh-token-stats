@@ -16,7 +16,7 @@ import { apply, CHANNEL, Config } from '../lib/index.js';
 test('the Host Config schema projects sidebarOrder to the browser as a volatile field', () => {
   const defaults = Config({});
   assert.equal(typeof defaults.sidebarOrder.get, 'function', 'sidebarOrder must be a synced Config ref');
-  assert.equal(defaults.sidebarOrder.get(), 100);
+  assert.equal(defaults.sidebarOrder.get(), 50);
   assert.equal(defaults.maxModels, 8);
   assert.equal(defaults.retainSessions, true);
   const configured = Config({ sidebarOrder: 60, maxModels: 4, retainSessions: false });

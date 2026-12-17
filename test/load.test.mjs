@@ -149,7 +149,7 @@ test('a left-sidebar entry and its main page share one id', () => {
   assert.equal(sidebars.length, 1, 'exactly one left-sidebar entry');
   const entry = sidebars[0];
   assert.equal(entry.id, 'token-stats');
-  assert.equal(entry.order, 100, 'the default order sits after the planned Skills / Archived entries');
+  assert.equal(entry.order, 50, 'the default order sits after the Skills / Archived entries at 40');
   assert.equal(typeof entry.label, 'function', 'the sidebar label must be a thunk for live locale changes');
   assert.equal(entry.label(), '用量统计');
   assert.equal(entry.component, loaded.mod.__test.components.SectionIcon, 'the sidebar row reuses the bar-chart glyph');
@@ -174,12 +174,12 @@ test('a left-sidebar entry and its main page share one id', () => {
 test('sidebarOrder is a row config option and leaves the Settings order alone', () => {
   const orderFor = (options) => loadClient('zh', options).registrations
     .find((entry) => entry.name === 'sidebar.panellist').order;
-  assert.equal(orderFor(undefined), 100);
-  assert.equal(orderFor({}), 100);
+  assert.equal(orderFor(undefined), 50);
+  assert.equal(orderFor({}), 50);
   assert.equal(orderFor({ sidebarOrder: 250 }), 250);
   assert.equal(orderFor({ sidebarOrder: 35 }), 35);
-  assert.equal(orderFor({ sidebarOrder: '250' }), 100, 'a non-number falls back to the default');
-  assert.equal(orderFor({ sidebarOrder: Number.NaN }), 100, 'a non-finite number falls back to the default');
+  assert.equal(orderFor({ sidebarOrder: '250' }), 50, 'a non-number falls back to the default');
+  assert.equal(orderFor({ sidebarOrder: Number.NaN }), 50, 'a non-finite number falls back to the default');
   const settings = loadClient('zh', { sidebarOrder: 250 }).registrations
     .find((entry) => entry.name === 'settings.section');
   assert.equal(settings.order, 40, 'the Settings section keeps its own order');
@@ -195,9 +195,9 @@ test('sidebarOrder is read through the browser-synced Config references too', ()
     get: (_target, key) => ({ get: () => (key === 'sidebarOrder' ? 42 : undefined) }),
   });
   assert.equal(orderFor(synced), 42);
-  assert.equal(orderFor({ sidebarOrder: { get: () => undefined } }), 100, 'an absent synced value keeps the default');
-  assert.equal(orderFor({ sidebarOrder: { get: () => 'not-a-number' } }), 100);
-  assert.equal(orderFor({ sidebarOrder: { get: () => { throw new Error('released config'); } } }), 100);
+  assert.equal(orderFor({ sidebarOrder: { get: () => undefined } }), 50, 'an absent synced value keeps the default');
+  assert.equal(orderFor({ sidebarOrder: { get: () => 'not-a-number' } }), 50);
+  assert.equal(orderFor({ sidebarOrder: { get: () => { throw new Error('released config'); } } }), 50);
 });
 
 test('the main page keeps the host page column and the sticky header', () => {

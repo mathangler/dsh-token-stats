@@ -59,9 +59,9 @@ K / M / B in English.
 
 Two equivalent ways in, rendering the same panel component and the same data:
 
-* **Usage in the left sidebar**: a global panel row at `order: 100`, after
-  Plugins, Automations and Review, with 30–90 left for the planned Skills and
-  Archived-sessions entries. Clicking it opens a **main-area** page (not the
+* **Usage in the left sidebar**: a global panel row at `order: 50`, after
+  Plugins (0), Automations (10), Review (20) and the Skills / Archived-sessions
+  entries (40), with 41–49 and 51+ still free for later entries. Clicking it opens a **main-area** page (not the
   Settings dialog): the host's 960px first-level page column (responsive
   `clamp(24px, 4vw, 48px)` gutters, its own scroll region, a 20px page title)
   around the identical content; the row reuses the Settings glyph (a bar chart).
@@ -71,7 +71,7 @@ Two equivalent ways in, rendering the same panel component and the same data:
 
 The sidebar row and its main page share the id `token-stats`. To move the row
 later you do not edit code: add `config.sidebarOrder` to the `token-stats` row in
-the profile's `cordis.patch.yml` (default 100), then reload/restart `dsh web`:
+the profile's `cordis.patch.yml` (default 50), then reload/restart `dsh web`:
 
 ```yaml
 - id: token-stats
@@ -82,7 +82,7 @@ the profile's `cordis.patch.yml` (default 100), then reload/restart `dsh web`:
 
 `sidebarOrder` only moves this plugin; every other entry sorts by its own
 `order`, so give one a smaller value to place it before this panel. It must be a
-number and defaults to 100 when omitted; the Host declares it as a `volatile`
+number and defaults to 50 when omitted; the Host declares it as a `volatile`
 Config field so the browser half reads the live value.
 
 ## Install
@@ -497,10 +497,10 @@ The host row accepts optional configuration:
   config:
     maxModels: 8
     retainSessions: true
-    sidebarOrder: 100
+    sidebarOrder: 50
 ```
 
-`sidebarOrder` moves the left-sidebar Usage row (default 100; see Entry points).
+`sidebarOrder` moves the left-sidebar Usage row (default 50; see Entry points).
 The Settings → Usage section keeps its own fixed `order: 40` and is unaffected.
 
 ## Tests

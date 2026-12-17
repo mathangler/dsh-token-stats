@@ -211,6 +211,10 @@ test('the main page keeps the host page column and the sticky header', () => {
     'the page column matches the host 960px pages');
   assert.ok(css.includes('.dts-page .dts-head-title{font-size:20px;line-height:28px;font-weight:500}'),
     'the page title uses the host first-level page step');
+  assert.ok(css.includes('.dts-page .dts-cards{grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}'),
+    'the main page gives overview cards room for the seven-day range (four columns at 960px)');
+  assert.ok(css.includes('.dts-page .dts-card-sub{white-space:nowrap}'),
+    'the main page subtext (seven-day range) must stay on one line');
 });
 
 test('the client registers one settings section with the agreed contract', () => {

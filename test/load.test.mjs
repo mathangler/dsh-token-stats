@@ -65,9 +65,10 @@ function makeNavRow(scans, label) {
 /**
  * Evaluate the bundle against a fake page and run `apply`.
  * @param activeLocale - locale id the fake locale service reports.
+ * @param options - optional row config handed to `apply`.
  * @returns captured module, registrations, style tags and scan counters.
  */
-function loadClient(activeLocale = 'zh') {
+function loadClient(activeLocale = 'zh', options = undefined) {
   const scans = { subtree: 0, doc: 0 };
   const styleTags = [];
   const observers = [];
@@ -129,7 +130,7 @@ function loadClient(activeLocale = 'zh') {
     }
     throw new Error('unexpected require: ' + name);
   });
-  mod.apply(ctx);
+  mod.apply(ctx, options);
 
   return { mod, doc, scans, styleTags, observers, timers, fire: (records) => callback(records), registrations, localeRegisters, injected, effects, fake: (label) => makeNavRow(scans, label) };
 }
@@ -137,9 +138,79 @@ function loadClient(activeLocale = 'zh') {
 test('the bundle registers itself under the package name', () => {
   const loaded = loadClient();
   assert.equal(loaded.mod.apply !== undefined, true);
-  // The panel and its sidebar glyph are two seats, and both are requested through
-  // `inject` so each waits for its own declaration.
-  assert.deepEqual(loaded.injected, ['settings.section', 'settings.section.icon']);
+  // The settings section and its glyph, the main page and its left-sidebar row:
+  // each seat is requested through `inject` so it waits for its own declaration.
+  assert.deepEqual(loaded.injected, ['settings.section', 'settings.section.icon', 'main', 'sidebar.panellist']);
+});
+
+test('a left-sidebar entry and its main page share one id', () => {
+  const loaded = loadClient('zh');
+  const sidebars = loaded.registrations.filter((entry) => entry.name === 'sidebar.panellist');
+  assert.equal(sidebars.length, 1, 'exactly one left-sidebar entry');
+  const entry = sidebars[0];
+  assert.equal(entry.id, 'token-stats');
+  assert.equal(entry.order, 100, 'the default order sits after the planned Skills / Archived entries');
+  assert.equal(typeof entry.label, 'function', 'the sidebar label must be a thunk for live locale changes');
+  assert.equal(entry.label(), '用量统计');
+  assert.equal(entry.component, loaded.mod.__test.components.SectionIcon, 'the sidebar row reuses the bar-chart glyph');
+
+  const mains = loaded.registrations.filter((candidate) => candidate.name === 'main');
+  assert.equal(mains.length, 1, 'exactly one main page');
+  assert.equal(mains[0].key, entry.id, 'the main key must match the sidebar id or clicking the row throws');
+  assert.equal(typeof mains[0].component, 'function');
+
+  const page = mains[0].component();
+  assert.equal(page.props.className, 'dts-page');
+  const scroll = page.children[0];
+  assert.equal(scroll.props.className, 'dts-page-scroll');
+  const content = scroll.children[0];
+  assert.equal(content.props.className, 'dts-page-content');
+  assert.equal(typeof content.children[0].type, 'function', 'the page wraps the same panel component');
+
+  const english = loadClient('en').registrations.find((candidate) => candidate.name === 'sidebar.panellist');
+  assert.equal(english.label(), 'Usage');
+});
+
+test('sidebarOrder is a row config option and leaves the Settings order alone', () => {
+  const orderFor = (options) => loadClient('zh', options).registrations
+    .find((entry) => entry.name === 'sidebar.panellist').order;
+  assert.equal(orderFor(undefined), 100);
+  assert.equal(orderFor({}), 100);
+  assert.equal(orderFor({ sidebarOrder: 250 }), 250);
+  assert.equal(orderFor({ sidebarOrder: 35 }), 35);
+  assert.equal(orderFor({ sidebarOrder: '250' }), 100, 'a non-number falls back to the default');
+  assert.equal(orderFor({ sidebarOrder: Number.NaN }), 100, 'a non-finite number falls back to the default');
+  const settings = loadClient('zh', { sidebarOrder: 250 }).registrations
+    .find((entry) => entry.name === 'settings.section');
+  assert.equal(settings.order, 40, 'the Settings section keeps its own order');
+});
+
+test('sidebarOrder is read through the browser-synced Config references too', () => {
+  const orderFor = (options) => loadClient('zh', options).registrations
+    .find((entry) => entry.name === 'sidebar.panellist').order;
+  assert.equal(orderFor({ sidebarOrder: { get: () => 75 } }), 75, 'a synced Config field is a live get() reference');
+  // A current Host hands an activation a Proxy where every field is a ref; fields
+  // without a synced value read undefined, and must not break the default.
+  const synced = new Proxy({}, {
+    get: (_target, key) => ({ get: () => (key === 'sidebarOrder' ? 42 : undefined) }),
+  });
+  assert.equal(orderFor(synced), 42);
+  assert.equal(orderFor({ sidebarOrder: { get: () => undefined } }), 100, 'an absent synced value keeps the default');
+  assert.equal(orderFor({ sidebarOrder: { get: () => 'not-a-number' } }), 100);
+  assert.equal(orderFor({ sidebarOrder: { get: () => { throw new Error('released config'); } } }), 100);
+});
+
+test('the main page keeps the host page column and the sticky header', () => {
+  const loaded = loadClient();
+  const css = loaded.styleTags[0].textContent;
+  assert.ok(css.includes('.dts-page{display:flex;flex-direction:column;height:100%;min-height:0;background:var(--dsw-alias-bg-base)'),
+    'the page owns the main column and the host page surface');
+  assert.ok(css.includes('.dts-page-scroll{flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable}'),
+    'the page scrolls inside itself');
+  assert.ok(css.includes('max-width:calc(960px + 2 * clamp(24px, 4vw, 48px))'),
+    'the page column matches the host 960px pages');
+  assert.ok(css.includes('.dts-page .dts-head-title{font-size:20px;line-height:28px;font-weight:500}'),
+    'the page title uses the host first-level page step');
 });
 
 test('the client registers one settings section with the agreed contract', () => {
@@ -572,34 +643,38 @@ test('the trend granularity follows the range', () => {
   assert.ok(__test.tickIndices(53, 6).length <= 6);
 });
 
-test('the day-scale window is a fixed eighteen weeks', () => {
+test('the day-scale window adapts its week count to the measured width', () => {
   const { __test } = loadClient().mod;
-  // The window is the whole question this panel answers, and a fixed column count
-  // is what keeps the block one shape: deriving it from the card made the block
-  // grow on a wide screen and shrink every square on a narrow one.
-  assert.equal(__test.heatmapWeeks(), 18, 'the window is fixed, whatever the card is');
-  const roomy = __test.gridGeometry(560);
-  assert.equal(roomy.weeks, 18);
-  assert.equal(roomy.cell, 26, 'a roomy card gets the fixed cell size, saw ' + roomy.cell);
-  // A narrower card than the fixed block shrinks the cells just enough to hold
-  // all eighteen columns, and the block still never overflows its slot.
-  const tight = __test.gridGeometry(530);
-  assert.equal(tight.weeks, 18, 'the window does not shrink with the card');
-  assert.ok(tight.cell < 26 && tight.cell > 24, 'a 530px dialog shaves the cell, saw ' + tight.cell);
-  for (const width of [1400, 1000, 820, 600, 560, 530, 420, 300]) {
+  const pitch = 26 + 3;
+  // Before a width is measured the former eighteen-week window is the fallback.
+  assert.equal(__test.heatmapWeeks(0), 18, 'unmeasured keeps the fallback');
+  assert.equal(__test.heatmapWeeks(), 18);
+  // Each width gets as many whole 26px weeks (plus 3px gaps) as fit, with the
+  // cell size and grid style unchanged. The wide sidebar page (928px inner
+  // column) is the case that motivated this: 31 weeks instead of 18.
+  for (const [width, weeks] of [
+    [1600, 54], [1400, 47], [1184, 40], [1000, 33], [928, 31], [820, 27],
+    [600, 20], [560, 18], [530, 17], [420, 13], [300, 9],
+  ]) {
+    assert.equal(__test.heatmapWeeks(width), weeks, 'width ' + width + ' fits ' + weeks + ' weeks');
     const geometry = __test.gridGeometry(width);
-    assert.equal(geometry.weeks, 18, 'the window never follows the card, at ' + width + 'px');
-    assert.ok(geometry.cell <= 26, 'the cell must not exceed the fixed size at ' + width + 'px: ' + geometry.cell);
-    assert.ok(geometry.cell >= 6, 'the cell must stay drawable at ' + width + 'px: ' + geometry.cell);
-    assert.ok(geometry.gridWidth <= width + 0.5, 'the block overflows a ' + width + 'px card: ' + geometry.gridWidth.toFixed(1));
-    if (width >= 560) {
-      assert.equal(geometry.height, roomy.height, 'the block keeps one height from a roomy card up, at ' + width + 'px');
-    } else {
-      assert.ok(geometry.height <= roomy.height, 'a shaved block can only get shorter, at ' + width + 'px');
-    }
+    assert.equal(geometry.weeks, weeks);
+    assert.equal(geometry.cell, 26, 'cells keep their 26px size at ' + width);
+    assert.equal(geometry.gridWidth, 18 + weeks * pitch, 'the grid is whole columns at ' + width);
+    assert.ok(geometry.gridWidth <= width + 0.5, 'the block must not overflow at ' + width);
+    assert.ok(width - geometry.gridWidth < pitch, 'the block fills the width to within one column at ' + width + ', leftover ' + (width - geometry.gridWidth));
+    assert.equal(geometry.height, 216, 'the day-scale height stays unchanged at ' + width);
   }
-  assert.ok(__test.gridGeometry(300).cell < __test.gridGeometry(530).cell, 'a narrow card shrinks the cell instead of overflowing');
+  // Only a card narrower than the minimum six-week window shrinks the cells;
+  // until then it loses columns rather than square size.
+  for (const width of [180, 150, 100]) {
+    const geometry = __test.gridGeometry(width);
+    assert.equal(geometry.weeks, 6, 'a tiny card keeps six weeks at ' + width);
+    assert.ok(geometry.cell < 26 && geometry.cell >= 6, 'only below the minimum window does the cell shrink at ' + width + ': ' + geometry.cell);
+    assert.ok(geometry.gridWidth <= width + 0.5, 'a tiny card must not overflow at ' + width);
+  }
   assert.equal(__test.gridGeometry(0).cell, 26, 'an unmeasured card assumes a typical one');
+  assert.equal(__test.gridGeometry(0).weeks, 18, 'an unmeasured grid keeps eighteen weeks');
 });
 
 /**
@@ -713,12 +788,47 @@ test('the day-scale views share one measured slot that reserves their height', (
     const geometry = __test.gridGeometry(width);
     assert.equal(__test.viewSlotHeight(width), Math.round(geometry.height), 'the slot must be the block its views draw at ' + width + 'px');
   }
-  // The block has one size from a roomy card upwards, so a wide dialog does not
-  // grow it: that was the "block is a bit too big" complaint. A card narrower
-  // than the fixed block shaves the cells instead.
+  // The block has one height at any normal width: a wider card gains week
+  // columns instead of growing taller, and a narrower one loses columns rather
+  // than shrinking every square.
   assert.equal(__test.viewSlotHeight(560), __test.viewSlotHeight(1600), 'the block must not grow with the card');
   assert.ok(__test.viewSlotHeight(560) < 230, 'the block stays compact, saw ' + __test.viewSlotHeight(560));
-  assert.ok(__test.viewSlotHeight(300) < __test.viewSlotHeight(560), 'only a narrow card shrinks it');
+  assert.equal(__test.viewSlotHeight(300), __test.viewSlotHeight(560), 'a narrow card loses columns instead of height');
+  assert.ok(__test.gridGeometry(300).weeks < __test.gridGeometry(560).weeks, 'the narrow card shows fewer weeks');
+});
+
+test('a wide measured slot fills with more weeks and the pager window follows it', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const recent = dayKeyBack(3);
+  const payload = {
+    generatedAt: 0,
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/m', provider: 'p', model: 'm', name: 'M', buckets: [100, 1, 0, 0] }],
+    days: [{ d: recent, b: [100, 1, 0, 0], m: [[0, 100, 1, 0, 0]] }],
+    range: { first: recent, last: recent },
+  };
+  __test.seedPayload(payload);
+  // The main-area page's inner column: 960px content minus the section padding.
+  __test.seedMeasuredWidth(928);
+  const Panel = __test.createPanel({}, { translate: t, subscribeLocale: () => () => {} });
+  const tree = Panel();
+  const all = collectAll(tree);
+  const heat = all.find((node) => node.type === __test.components.Heatmap);
+  assert.ok(heat !== undefined, 'the panel renders the daily view');
+  assert.equal(heat.props.width, 928, 'the heatmap gets the measured slot width');
+  const geometry = __test.gridGeometry(928);
+  assert.equal(geometry.weeks, 31);
+  const cells = collectAll(heat.type(heat.props))
+    .filter((node) => typeof node.props.className === 'string' && node.props.className.split(' ').includes('dts-cell'));
+  assert.equal(cells.length, 31 * 7, 'a 928px slot fills with 31 whole weeks');
+  const block = collectAll(heat.type(heat.props)).find((node) => node.props.className === 'dts-heat');
+  assert.equal(block.props.style.width, geometry.gridWidth + 'px', 'the grid uses its full computed width');
+  const range = all.find((node) => node.props.className === 'dts-page-range');
+  assert.ok(range !== undefined, 'the pager label is rendered');
+  const today = new Date();
+  const expectedStart = __test.dayKeyOf(__test.addDays(today, -(today.getDay() + 6) % 7 - 7 * (31 - 1)));
+  assert.equal(String(range.children), expectedStart + ' \u2192 ' + dayKeyBack(0), 'the pager label uses the same 31-week window');
 });
 
 test('the two day-scale views derive one window from a passed width', () => {

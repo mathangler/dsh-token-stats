@@ -1,6 +1,7 @@
 # dsh-token-stats
 
-Token usage statistics for DeepSeek Harness, mounted as a Settings page.
+Token usage statistics for DeepSeek Harness: a **Usage** entry in the left sidebar
+opens a standalone main-area page, and the same page is also mounted in Settings.
 
 It reads the durable session logs this machine already has and turns them into
 the numbers you would otherwise have to guess at.
@@ -10,18 +11,20 @@ the numbers you would otherwise have to guess at.
 | Block | What it is |
 |---|---|
 | Dashboard | Six figures: lifetime tokens, peak day (with its date), today, last 7 days, daily average (per active day), and the cache-read share of all tokens |
-| Daily | A GitHub-style contribution heatmap: a **fixed eighteen weeks** of 26px squares, centred in the card, ending today. The window is deliberately not derived from the card width — that made the block grow on a wide screen and squeeze every square on a narrow one — so a card narrower than the block shaves the cells just enough to hold all eighteen columns. Colour depth is continuous (see below). Days that have not happened yet keep a dashed slot |
+| Daily | A GitHub-style contribution heatmap ending today: 26px squares with 3px gaps whose **week-column count adapts to the available width** (filling it to within one column; about 31 weeks on the wide main-area page, fewer in narrow cards, minimum 6, with 18 weeks as the unmeasured-first-frame fallback), centred in the card. The cell size, gaps and palette themselves do not change. Colour depth is continuous (see below). Days that have not happened yet keep a dashed slot |
 | Weekly | One bar per week over the **same block**: same window, column pitch, width and height, aligned column-for-column, with each bar inset inside its column so consecutive weeks read as separate bars |
 | Trend | One smooth line per model over the selected range. The axis granularity follows the range: day up to a month, week up to six months, month up to two years, year beyond |
 | Share | A ring chart of per-model usage in the selected range, with a named legend and the range total in the middle |
 
 ### Paging through older history
 
-The day-scale block holds one fixed window, so the window can be moved: the two
-arrows beside the section title step it back and forward a whole window at a time,
-and the label between them states which stretch is on screen. Both the daily grid and
-the weekly bars move together — they are one block seen two ways, so a page is a page
-for whichever view is selected.
+The day-scale block holds one window at a time (the whole week columns that fit
+the current width), so the window can be moved: the two arrows beside the section
+title step it back and forward a whole window at a time, and the label between them
+states which stretch is on screen. Both the daily grid and the weekly bars move
+together — they are one block seen two ways, so a page is a page for whichever view
+is selected. When the width changes, the week count and with it the paging window
+change too.
 
 An arrow is offered **only when there is usage in that direction**, and it is dimmed
 rather than removed when there is not, so the control neither moves under the pointer
@@ -30,7 +33,7 @@ the current metric instead of stepping through blank windows, and it is computed
 the data itself, so it never lands on an empty page.
 
 The control is always visible, including when one window covers all of history. There
-the grid is still the last eighteen weeks ending today, so both arrows are dimmed and
+the grid is still the last whole weeks ending today that fit the current width, so both arrows are dimmed and
 do nothing — that is deliberate: it makes paging discoverable before there is anything
 to page through, and the label keeps stating which period is on screen, which stops
 being obvious as soon as the window can move. An arrow lightens up exactly when the
@@ -51,6 +54,36 @@ A metric switcher drives the heatmap, the trend and the ring together:
 
 All displayed numbers are unit-scaled in the active locale: 万 / 亿 in Chinese,
 K / M / B in English.
+
+## Entry points
+
+Two equivalent ways in, rendering the same panel component and the same data:
+
+* **Usage in the left sidebar**: a global panel row at `order: 100`, after
+  Plugins, Automations and Review, with 30–90 left for the planned Skills and
+  Archived-sessions entries. Clicking it opens a **main-area** page (not the
+  Settings dialog): the host's 960px first-level page column (responsive
+  `clamp(24px, 4vw, 48px)` gutters, its own scroll region, a 20px page title)
+  around the identical content; the row reuses the Settings glyph (a bar chart).
+  Like every global panel it can be unpinned/re-pinned from More, and clicking a
+  session or New Session returns to the conversation.
+* **Settings → Usage**: the original entry stays and shows the same content.
+
+The sidebar row and its main page share the id `token-stats`. To move the row
+later you do not edit code: add `config.sidebarOrder` to the `token-stats` row in
+the profile's `cordis.patch.yml` (default 100), then reload/restart `dsh web`:
+
+```yaml
+- id: token-stats
+  name: dsh-token-stats
+  config:
+    sidebarOrder: 60
+```
+
+`sidebarOrder` only moves this plugin; every other entry sorts by its own
+`order`, so give one a smaller value to place it before this panel. It must be a
+number and defaults to 100 when omitted; the Host declares it as a `volatile`
+Config field so the browser half reads the live value.
 
 ## Install
 
@@ -153,7 +186,7 @@ exactly on every turn the deriver can derive.
 
 ## Colour scale
 
-The heatmap anchors its depth on the busiest day in the current page (18 weeks) for
+The heatmap anchors its depth on the busiest day in the current page (the whole week columns that fit the width) for
 the selected metric, using a floorless power curve:
 
 `depth = min(1, day usage / busiest day in page) ** 0.35`
@@ -464,7 +497,11 @@ The host row accepts optional configuration:
   config:
     maxModels: 8
     retainSessions: true
+    sidebarOrder: 100
 ```
+
+`sidebarOrder` moves the left-sidebar Usage row (default 100; see Entry points).
+The Settings → Usage section keeps its own fixed `order: 40` and is unaffected.
 
 ## Tests
 

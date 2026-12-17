@@ -11,7 +11,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import { apply, CHANNEL } from '../lib/index.js';
+import { apply, CHANNEL, Config } from '../lib/index.js';
+
+test('the Host Config schema projects sidebarOrder to the browser as a volatile field', () => {
+  const defaults = Config({});
+  assert.equal(typeof defaults.sidebarOrder.get, 'function', 'sidebarOrder must be a synced Config ref');
+  assert.equal(defaults.sidebarOrder.get(), 100);
+  assert.equal(defaults.maxModels, 8);
+  assert.equal(defaults.retainSessions, true);
+  const configured = Config({ sidebarOrder: 60, maxModels: 4, retainSessions: false });
+  assert.equal(configured.sidebarOrder.get(), 60, 'a configured value is visible through the live ref');
+  assert.equal(configured.maxModels, 4, 'ordinary fields stay plain Host values');
+  assert.equal(configured.retainSessions, false);
+  assert.equal(Config({ sidebarOrder: -5 }).sidebarOrder.get(), -5, 'any finite number is accepted');
+});
 
 /**
  * Install the plugin against a stub context and return the registered route.

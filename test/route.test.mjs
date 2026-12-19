@@ -44,14 +44,23 @@ function mount(config, options = {}) {
   // The projection change feed, when a test provides one: the plugin subscribes to it to
   // push updates instead of making the panel poll.
   const projections = options.projections;
+  const pendingInjects = [];
+  let projectionsActive = options.deferProjections !== true;
   const ctx = {
     effect: (fn) => { const dispose = fn(); disposers.push(dispose); return dispose; },
     get: (name) => {
       if (name === 'connection') return connection;
-      if (name === 'sessionProjections') return projections;
+      if (name === 'sessionProjections') return projectionsActive ? projections : undefined;
       return undefined;
     },
-    inject: (names, run) => { warmups.push(names); run(); },
+    inject: (names, run) => {
+      warmups.push(names);
+      if (options.deferProjections === true && names.length === 1 && names[0] === 'sessionProjections') {
+        pendingInjects.push(run);
+        return;
+      }
+      run(ctx);
+    },
     webServer: { register: (route) => { routes.push(route); return () => {}; } },
   };
   apply(ctx, config);
@@ -59,6 +68,10 @@ function mount(config, options = {}) {
     route: routes[0],
     warmups,
     disposers,
+    activateProjections: () => {
+      projectionsActive = true;
+      while (pendingInjects.length > 0) pendingInjects.shift()(ctx);
+    },
     dispose: () => { for (const dispose of disposers) if (typeof dispose === 'function') dispose(); },
   };
 }
@@ -358,7 +371,15 @@ test('a recorded settlement is pushed to an open panel, other units are not', as
       return () => { unsubscribed += 1; listener = null; };
     },
   };
-  const mounted = mount(undefined, { projections });
+  const sessionQuery = {
+    listSessions: async () => [],
+    listEvents: async () => [],
+    readSession: async () => { throw new Error('no sessions'); },
+  };
+  const mounted = mount({ sessionQuery, cachePath: null, aggregateTtlMs: 60_000 }, { projections });
+  // Let the eager warm-up scan finish before attaching a stream, so the only frame
+  // this test counts is the one caused by the recorded settlement below.
+  await new Promise((resolve) => setTimeout(resolve, 80));
   const frames = [];
   const res = {
     statusCode: 0,
@@ -375,10 +396,85 @@ test('a recorded settlement is pushed to an open panel, other units are not', as
   await new Promise((resolve) => setTimeout(resolve, 900));
   assert.equal(changedFrames(), 0, 'a unit this panel does not show must not trigger a scan');
 
-  listener({}, 'tokenUsage', {}, 2);
+  listener({ id: 's1' }, 'tokenUsage', { uncachedInputTokens: 5, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }, 2);
   await new Promise((resolve) => setTimeout(resolve, 1400));
   assert.equal(changedFrames(), 1, 'the settlement reaches the panel without a click');
 
   mounted.dispose();
   assert.equal(unsubscribed, 1, 'unloading the plugin unsubscribes from the feed');
+});
+
+test('the projection feed subscribes when sessionProjections becomes active later', async () => {
+  let listener = null;
+  let unsubscribed = 0;
+  const projections = {
+    onChanged: (fn) => {
+      listener = fn;
+      return () => { unsubscribed += 1; listener = null; };
+    },
+  };
+  const sessionQuery = {
+    listSessions: async () => [],
+    listEvents: async () => [],
+    readSession: async () => { throw new Error('no sessions'); },
+  };
+  const mounted = mount(
+    { sessionQuery, cachePath: null, aggregateTtlMs: 60_000 },
+    { projections, deferProjections: true },
+  );
+  assert.equal(listener, null, 'no listener is attached before the registry is active');
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  mounted.activateProjections();
+  assert.equal(typeof listener, 'function', 'the deferred inject callback subscribes once active');
+
+  // A fresh aggregate now advertises push: true.
+  const refreshed = fakeResponse();
+  await mounted.route.handler(fakeRequest({ url: CHANNEL + '/refresh', body: '{}' }), refreshed);
+  assert.equal(JSON.parse(refreshed.body).value.push, true, 'the payload advertises the now-active feed');
+
+  const frames = [];
+  const res = {
+    statusCode: 0,
+    headers: {},
+    writeHead(status, headers) { this.statusCode = status; this.headers = headers; },
+    write(frame) { frames.push(String(frame)); },
+    end() {},
+  };
+  await mounted.route.handler({ method: 'GET', url: CHANNEL + '/events', headers: {}, on: () => {} }, res);
+  listener({ id: 's1' }, 'tokenUsage', { uncachedInputTokens: 5, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }, 1);
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  assert.ok(frames.some((frame) => frame.startsWith('event: changed')), 'an event reaches the stream after late activation');
+  mounted.dispose();
+  assert.equal(unsubscribed, 1, 'unloading the plugin disposes the late subscription');
+});
+
+test('a change with no stream attached is remembered and scanned on the next summary', async () => {
+  let listener = null;
+  const projections = {
+    onChanged: (fn) => { listener = fn; return () => { listener = null; }; },
+  };
+  let listings = 0;
+  const sessionQuery = {
+    listSessions: async () => { listings += 1; return []; },
+    listEvents: async () => [],
+    readSession: async () => { throw new Error('no sessions'); },
+  };
+  const mounted = mount(
+    { sessionQuery, cachePath: null, aggregateTtlMs: 60_000 },
+    { projections },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const before = listings;
+  listener({ id: 's1' }, 'tokenUsage', { uncachedInputTokens: 5, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }, 1);
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  assert.equal(listings, before, 'no scan runs when the debounce fires with zero streams attached');
+
+  const res = fakeResponse();
+  await mounted.route.handler(fakeRequest({ body: '{}' }), res);
+  const value = JSON.parse(res.body).value;
+  assert.equal(value.stale, true, 'the dirty revision makes the answer stale even inside the TTL');
+  assert.equal(value.pending, true, 'and reports the queued follow-up scan');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.ok(listings > before, 'the summary request starts the overdue scan');
+  mounted.dispose();
 });

@@ -1607,8 +1607,9 @@ test('the detail table lists the newest days of the period, and says so', () => 
  * asks for the fresh answer, not for another scan; the timer is a minute-long backstop
  * that also only reads; and a reconnect asks once.
  */
-test('a push frame reads the fresh answer instead of forcing another scan', () => {
+test('a push frame reads the fresh answer; reconnects and the backstop reconcile', () => {
   assert.match(source, /const AUTO_REFRESH_MS = 60000;/, 'the backstop tick is a minute');
+  assert.match(source, /const FALLBACK_POLL_MS = 12000;/, 'a broken stream falls back to a 12s poll');
   assert.ok(source.includes("addEventListener('changed', onChanged)"), 'the changed handler is attached');
   const changedAt = source.indexOf('const onChanged = () => {');
   assert.ok(changedAt > 0, 'the changed handler exists');
@@ -1618,12 +1619,56 @@ test('a push frame reads the fresh answer instead of forcing another scan', () =
   const tickAt = source.indexOf('const tick = () => {');
   assert.ok(tickAt > 0, 'the backstop tick exists');
   const tick = source.slice(tickAt, tickAt + 160);
-  assert.ok(tick.includes('load(false, 0, true)'), 'the tick reads without forcing');
+  assert.ok(tick.includes('load(true, 0, true)'), 'the minute backstop performs a quiet forced reconcile');
   assert.ok(source.includes("addEventListener('open', onOpen)"), 'a reconnect asks once on open');
   const openAt = source.indexOf('const onOpen = () => {');
   assert.ok(openAt > 0, 'the open handler exists');
   const open = source.slice(openAt, openAt + 240);
-  assert.ok(open.includes('load(false, 0, true)'), 'and that read does not force either');
+  assert.ok(open.includes('load(true, 0, true)'), 'a reconnect reconciles instead of only reading cache');
+  assert.ok(source.includes("addEventListener('error', onError)"), 'stream errors clear the open flag');
+  const fallbackAt = source.indexOf('const fallback = () => {');
+  assert.ok(fallbackAt > 0, 'the degraded poll exists');
+  const fallback = source.slice(fallbackAt, fallbackAt + 360);
+  assert.ok(fallback.includes('streamOpen.current !== true') && fallback.includes('load(true, 0, true)'),
+    'when the stream is not open the fallback forces a reconcile');
+});
+
+test('pending catch-up answers keep the long polling budget and show updating state', () => {
+  const { __test } = loadClient().mod;
+  assert.equal(__test.staleFollowUp({ stale: false, scanning: false, pending: true, days: [] }, 0), true,
+    'a queued follow-up scan is not a final answer');
+  assert.equal(
+    __test.staleFollowUp({ stale: true, scanning: false, pending: true, days: [] }, __test.STALE_MAX_TRIES),
+    true,
+    'pending rides the long scan budget instead of the short stale one',
+  );
+  assert.equal(
+    __test.staleFollowUp({ stale: true, scanning: false, pending: true, days: [] }, __test.SCAN_MAX_TRIES),
+    false,
+    'and stays bounded',
+  );
+  assert.ok(__test.FALLBACK_POLL_MS >= 10000 && __test.FALLBACK_POLL_MS <= 15000, 'the fallback poll is 10–15s');
+  assert.equal(__test.ZH.catchingUp, '仍在补齐…');
+  assert.equal(__test.ZH.refreshing, '更新中…');
+  assert.equal(__test.EN.catchingUp, 'Still catching up…');
+  assert.equal(__test.EN.refreshing, 'Updating…');
+  assert.ok(source.includes("payload !== null && payload.pending === true"), 'the header renders the catching-up state');
+});
+
+test('client refresh logic versions answers and queues, rather than drops, updates during a press', () => {
+  // The browser shim never runs effects, so these concurrency guards are pinned on
+  // the source: only the newest request may apply or schedule, a press keeps quiet
+  // updates queued and flushes one afterwards, and follow-up timers are cleared
+  // before replacement.
+  assert.ok(source.includes('const request = ++requestSeq.current;'), 'each request gets a ticket');
+  assert.ok(source.includes('requestSeq.current === request'), 'only the newest request may write state');
+  assert.ok(source.includes('queuedQuiet.current = true;'), 'a quiet trigger during a press is remembered');
+  assert.ok(source.includes('if (alive.current !== false) load(false, 0, true);'), 'and flushed after the press settles');
+  assert.ok(source.includes('if (generatedAt >= appliedAt.current)'), 'an older aggregate cannot overwrite a newer one');
+  const timerAt = source.indexOf('const scheduleFollowUp = (fn, delay) => {');
+  assert.ok(timerAt > 0, 'one follow-up scheduler exists');
+  const timer = source.slice(timerAt, timerAt + 300);
+  assert.ok(timer.includes('clearTimeout(timer.current)'), 'a new follow-up replaces the old timer');
 });
 
 test('durations read in the unit a person would use', () => {

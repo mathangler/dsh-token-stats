@@ -1054,7 +1054,7 @@ test('a listing that never settles skips the round instead of failing it', async
   const query = stubQuery([{ header: { id: 's1', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) }]);
   const handlers = createHandlers(
     { get: () => undefined },
-    { sessionQuery: query, cachePath: null, aggregateTtlMs: 60_000, listTimeoutMs: 30, degradedRetryMs: 5 },
+    { sessionQuery: query, cachePath: null, aggregateTtlMs: 60_000, listTimeoutMs: 30, degradedRetryMs: 500 },
   );
   await settled(handlers);
   // Now make the listing hang forever.
@@ -1068,7 +1068,8 @@ test('a listing that never settles skips the round instead of failing it', async
     after = await handlers.summary({});
   }
   assert.equal(after.scanning, false, 'the skipped round must stop claiming to be running');
-  assert.equal(after.stale, false, 'and the panel must stop polling for it');
+  assert.equal(after.stale, true, 'but the answer stays stale while its automatic retry is queued');
+  assert.equal(after.pending, true, 'and the queued retry is visible to the client');
   assert.equal(after.error, '', 'it is not a fault, so it is not shown as one');
   assert.match(after.warning, /timed out/, 'the skipped round says why');
   assert.deepEqual(after.models[0].buckets, [4, 2, 0, 0], 'with the held numbers still shown');
@@ -1083,7 +1084,7 @@ test('a scan that cannot list its sessions keeps serving the last numbers', asyn
   const query = stubQuery([{ header: { id: 's1', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) }]);
   const handlers = createHandlers(
     { get: () => undefined },
-    { sessionQuery: query, cachePath: null, aggregateTtlMs: 60_000, degradedRetryMs: 5 },
+    { sessionQuery: query, cachePath: null, aggregateTtlMs: 60_000, degradedRetryMs: 500 },
   );
   await settled(handlers);
   // A listing that throws outright is treated the same way: transient until proven
@@ -1096,7 +1097,8 @@ test('a scan that cannot list its sessions keeps serving the last numbers', asyn
     after = await handlers.summary({});
   }
   assert.equal(after.scanning, false);
-  assert.equal(after.stale, false, 'the previous numbers are the best answer there is');
+  assert.equal(after.stale, true, 'the held numbers stay stale until the automatic retry lands');
+  assert.equal(after.pending, true, 'and the retry is reported as queued');
   assert.equal(after.error, '', 'a transient listing failure is not a panel error');
   assert.match(after.warning, /listing exploded/);
   assert.deepEqual(after.models[0].buckets, [4, 2, 0, 0]);
@@ -1164,6 +1166,179 @@ test('a scan that leaves work behind queues the next round by itself', async () 
     ['prov/m'],
     'every session ends up attributed, with no placeholder left',
   );
+  handlers.stop();
+});
+
+test('a pushed live total reconciles a live session before the cache checkpoint catches up', async () => {
+  const session = { header: { id: 's1', isSeeded: false }, live: true, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) };
+  const query = incrementalQuery([session]);
+  // The persisted projection checkpoint is still at seq 3 with the old total,
+  // while the real-time projection has already settled another assistant message.
+  const staleCheckpoint = {
+    asOfSeq: 3,
+    values: { tokenUsage: { uncachedInputTokens: 4, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0 } },
+  };
+  const projections = { getProjectionsFromCache: () => staleCheckpoint };
+  const handlers = createHandlers(
+    { get: () => undefined },
+    { sessionQuery: query, sessionProjections: projections, cachePath: null, aggregateTtlMs: 600000 },
+  );
+  const first = await settled(handlers);
+  assert.deepEqual(first.models[0].buckets, [4, 2, 0, 0]);
+  const callsAfterFirst = query.calls.length;
+
+  // The live log grows and the real-time projection reports the new total at seq 6.
+  session.events = session.events.concat([
+    { type: 'turn/start', time: 1789000100000, data: { turn: 2 } },
+    { type: 'step/start', time: 1789000100000, data: { step: 1 } },
+    assistant(1789000100000, 2, 1, 'prov', 'm', usage(6, 3, 0, 0)),
+  ]);
+  assert.equal(
+    handlers.noteUsage('s1', { uncachedInputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 }, 6),
+    true,
+    'a newer real-time total advances the revision',
+  );
+  // Out-of-order / unchanged totals from older events do not regress or rescan.
+  assert.equal(
+    handlers.noteUsage('s1', { uncachedInputTokens: 4, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0 }, 3),
+    false,
+    'an older event is ignored',
+  );
+
+  // A plain summary (not force, TTL still fresh) notices the dirty revision, starts
+  // the follow-up scan, and answers stale/pending so the client keeps checking.
+  const dirty = await handlers.summary({});
+  assert.equal(dirty.stale, true, 'the dirty revision makes the old aggregate stale');
+  assert.equal(dirty.pending, true, 'and the queued follow-up is reported');
+  let second = dirty;
+  for (let i = 0; i < 400; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+    second = await handlers.summary({});
+    if (second.stale === false && second.pending === false) break;
+  }
+  assert.deepEqual(second.models[0].buckets, [10, 5, 0, 0], 'the live total is used instead of the stale checkpoint total');
+  assert.equal(second.scope.read, 1, 'the changed live session was folded, not carried as unchanged');
+  assert.ok(query.calls.slice(callsAfterFirst).some((call) => call[0] === 4), 'the delta read starts after the last folded event');
+  const callsAfterSecond = query.calls.length;
+
+  // Once reconciled, the stale checkpoint no longer causes another log read: the
+  // recorded real-time total is the watermark the published split is stamped with.
+  const again = await settled(handlers, { force: true });
+  assert.deepEqual(again.models[0].buckets, [10, 5, 0, 0]);
+  assert.equal(again.scope.read, 0, 'no re-fold while the applied live total is unchanged');
+  assert.equal(query.calls.length, callsAfterSecond, 'the observation was not read again');
+});
+
+test('a change arriving during a scan stays pending and a follow-up scan lands it', async () => {
+  const session = { header: { id: 's1', isSeeded: false }, live: true, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) };
+  const query = incrementalQuery([session]);
+  const handlers = createHandlers(
+    { get: () => undefined },
+    { sessionQuery: query, cachePath: null, aggregateTtlMs: 600000, pressWaitMs: 0 },
+  );
+  await settled(handlers);
+
+  // Hold the next scan's listing after it started (so its revision snapshot is
+  // fixed), then record two further settlements while it is in flight.
+  let releaseList;
+  let enteredList;
+  const entered = new Promise((resolve) => { enteredList = resolve; });
+  const held = new Promise((resolve) => { releaseList = resolve; });
+  const listSessions = query.listSessions;
+  let suspend = true;
+  query.listSessions = async () => {
+    const rows = await listSessions();
+    if (suspend) {
+      suspend = false;
+      enteredList();
+      await held;
+    }
+    return rows;
+  };
+
+  session.events = session.events.concat([
+    { type: 'turn/start', time: 1789000100000, data: { turn: 2 } },
+    { type: 'step/start', time: 1789000100000, data: { step: 1 } },
+    assistant(1789000100000, 2, 1, 'prov', 'm', usage(6, 3, 0, 0)),
+  ]);
+  assert.equal(handlers.noteUsage('s1', { uncachedInputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 }, 6), true);
+  await handlers.summary({});
+  await entered;
+
+  // A second change lands while that scan is held: the first scan's snapshot cannot
+  // include it, so its completion must leave the aggregate marked stale/pending.
+  session.events = session.events.concat([
+    { type: 'turn/start', time: 1789000200000, data: { turn: 3 } },
+    { type: 'step/start', time: 1789000200000, data: { step: 1 } },
+    assistant(1789000200000, 3, 1, 'prov', 'm', usage(6, 3, 0, 0)),
+  ]);
+  assert.equal(handlers.noteUsage('s1', { uncachedInputTokens: 16, outputTokens: 8, cacheReadTokens: 0, cacheWriteTokens: 0 }, 9), true);
+  releaseList();
+
+  let sawIntermediate = false;
+  let final = null;
+  for (let i = 0; i < 600; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+    const answer = await handlers.summary({});
+    if (answer.pending === true || answer.stale === true) sawIntermediate = true;
+    if (answer.stale === false && answer.pending === false && answer.models.length > 0
+      && answer.models[0].buckets[0] === 16) {
+      final = answer;
+      break;
+    }
+  }
+  assert.ok(sawIntermediate, 'the answer stayed stale/pending until the follow-up caught up');
+  assert.ok(final !== null, 'the follow-up scan published the latest total');
+  assert.deepEqual(final.models[0].buckets, [16, 8, 0, 0]);
+  assert.equal(final.pending, false);
+  handlers.stop();
+});
+
+test('each successful catch-up round broadcasts to open panels', async () => {
+  const sessions = [1, 2, 3].map((n) => ({
+    header: { id: 's' + n, isSeeded: false, version: 4, createdAt: 1789000000000 + n },
+    inheritedEventCount: 0,
+    events: sessionEvents('m', usage(4 * n, 2 * n, 0, 0), 1789000000000 + n * 1000),
+  }));
+  const totals = {};
+  for (const session of sessions) {
+    const buckets = session.events.find((event) => event.type === 'assistant/message').data.usage;
+    totals[session.header.id] = {
+      uncachedInputTokens: buckets.inputTokens,
+      outputTokens: buckets.outputTokens,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    };
+  }
+  let asked = 's1';
+  const projectionCache = {
+    recordFor: (id) => {
+      asked = id;
+      return totals[id] === undefined
+        ? undefined
+        : { identity: { formatVersion: 4 }, rows: { tokenUsage: { ver: 2, seq: 42, val: { totals: {}, last: null } } } };
+    },
+  };
+  const projections = { viewCheckpoint: () => ({ tokenUsage: totals[asked] }) };
+  let published = 0;
+  const handlers = createHandlers(
+    { get: () => undefined },
+    {
+      sessionQuery: stubQuery(sessions), sessionProjectionCache: projectionCache, sessionProjections: projections,
+      cachePath: null, aggregateTtlMs: 60_000,
+      maxDecodesPerScan: 1, catchUpDelayMs: 1, onPublished: () => { published += 1; },
+    },
+  );
+  const first = await settled(handlers, { force: true });
+  assert.ok(first.scope.deferred > 0);
+  let final = first;
+  for (let i = 0; i < 400; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    final = await handlers.summary({});
+    if ((final.scope.deferred ?? 0) === 0 && (final.scope.pending ?? 0) === 0) break;
+  }
+  assert.equal(final.scope.deferred, 0);
+  assert.ok(published >= 3, 'the initial scan and every catch-up round notified listeners, saw ' + published);
   handlers.stop();
 });
 

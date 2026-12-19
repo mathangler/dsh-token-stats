@@ -328,11 +328,17 @@ below follows from that.
 * **A scan costs what changed, not what exists.** A live session is folded incrementally:
   the host keeps one fold state per session and feeds it only the events after the last
   seq it saw (`observation.data.readEvents`), instead of re-folding the whole log each
-  time a message settles. A push frame is read as "look again", not "scan again" — the
-  host has already scanned before it broadcasts — and a settlement with no panel attached
-  starts no scan at all. The 60-second tick is a backstop that also only reads, and a
-  reconnect asks once so a dropped stream heals. Model display names may hold a scan for
-  at most 1.5 s, and an unchanged rollup is not rewritten. The live path also avoids the
+  time a message settles. A push frame is read as "look at the host's result again"; no
+  duplicate scan is forced. A settlement with no panel attached starts no scan at all:
+  it advances a dirty revision, and the next panel open or summary ignores a fresh TTL
+  and scans immediately. For active sessions the host reconciles against the real-time
+  `tokenUsage` total instead of waiting for the write-behind checkpoint (5s / 200
+  events); a change arriving during a scan stays in the revision and gets its own
+  follow-up round, and every successful scan (including background catch-up) broadcasts
+  only after publishing. The 60-second tick performs a quiet forced reconcile; while the
+  SSE stream is not OPEN or errors, the visible panel polls forcibly every 12s, and a
+  reconnect forces one reconcile. Model display names may hold a scan for at most 1.5 s,
+  and an unchanged rollup is not rewritten. The live path also avoids the
   `observation.events` array that 0.3.0-rc.2 marks deprecated, falling back to it only
   on a harness without `data.readEvents`.
 * **An efficiency card answers "was that work worth it?"** Each day carries its turn and
@@ -359,12 +365,21 @@ below follows from that.
   The older record lookup stays as the pre-0.3.0 path. Both were run side by side over a
   live corpus (112 sessions): every session agreed to the token, and forked sessions were
   skipped by both, so the accounting boundary is unchanged.
-* **The panel updates when usage is recorded, not when it polls.** The host subscribes to
-  `sessionProjections.onChanged`, coalesces a burst of settlements into one scan, and
-  pushes a frame to every open panel over `<channel>/events` (a Server-Sent-Events stream
-  with a 20s heartbeat). The 30-second poll remains as a backstop for a harness without
-  the change feed; the payload carries `push: true` only when a stream can actually
-  deliver, so the browser never opens one against a dead endpoint.
+* **The panel updates when usage is recorded, without waiting for the lagging checkpoint.**
+  The host subscribes to `sessionProjections.onChanged` once the optional service is
+  ready (`ctx.inject`, so startup order cannot silently disable push). Each `tokenUsage`
+  change records that session's real-time totals and event seq and advances a dirty
+  revision. After the 700ms coalescing window the scan folds active/dirty sessions from
+  those live totals, so a persisted checkpoint that only flushes every 5s / 200 events
+  can no longer make the scan take the "unchanged" exit. One scan runs at a time: a
+  change arriving while it is in flight remains ahead in the revision, the aggregate
+  stays `stale` / `pending`, and the client follows up automatically. Catch-up rounds
+  broadcast after each successful publish; partial numbers may rise progressively while
+  the UI shows "Updating… / Still catching up…". With no stream attached the change only
+  advances the dirty revision; the next open or summary ignores a fresh TTL and scans.
+  Frames travel over `<channel>/events` (SSE, 20s heartbeat) and the payload carries
+  `push: true` only after the subscription really succeeded, so the browser never opens
+  one against a dead endpoint.
 * **Known limit: a forked session can miss its platform row.** The projection cache binds a
   record to the session's lifecycle *including the inherited fork prefix length*, which is
   session state and not part of the header a listing carries. For a `isSeeded` session the
@@ -381,10 +396,14 @@ below follows from that.
   (two overlapping presses still share one) and waits up to `DEFAULT_PRESS_WAIT_MS`
   (500ms) for it, so a warm scan comes back finished in one round trip: measured
   40–61ms per press, `stale: false`, no follow-up request.
-* **The panel keeps itself current.** While it is open and visible it rescans quietly
-  every 30s, and coming back to the tab triggers one if the last answer is older than
-  15s. It used to read once per open and then only on a press, so leaving the panel open
-  showed frozen numbers until someone clicked.
+* **The panel keeps itself current, and the client cannot be stranded by races.** While
+  open and visible it performs a quiet forced reconcile every 60s; returning to the tab
+  asks for a summary immediately (no 15s gate). While SSE is not OPEN or errors, the
+  visible page forces a poll every 12s and forces one reconcile on reconnect. Every
+  request carries an increasing ticket so only the newest may write state or schedule a
+  follow-up — an older response cannot overwrite newer numbers. Automatic signals during
+  a manual refresh are queued and flushed once it settles instead of being dropped, and
+  at most one follow-up timer exists at a time.
 * **A background refresh can never freeze the button.** Each load owns the spinner and the
   disabled state it turned on, and releases them even when a newer load superseded its
   answer; a background refresh also yields to a press instead of interrupting it. Without
@@ -408,7 +427,7 @@ A refresh in the steady state does **no log decodes at all** (`read 0, reused 36
 remainder is one `listSessions`. The displayed total is unchanged across presses, which
 is expected: it only moves when a session log grows.
 
-**What the background refresh costs.** The panel refreshes itself every 30s while open and
+**What the background refresh costs.** The panel forces a reconcile every 60s while open and visible (or polls every 12s while SSE is not open), and reconciles on returning to the tab.
 visible, and on returning to the tab. Measured on a corpus of 111 sessions / 25 days /
 5 models, with two live logs being appended by another process (the worst case, because
 those logs must be re-read):

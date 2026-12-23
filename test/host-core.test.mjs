@@ -365,12 +365,12 @@ test('a live session is still parsed so unflushed events are counted', async () 
  * the fold the same events without copying them.
  */
 test('a live session is observed once instead of listed and then read', async () => {
-  const query = observingQuery([{ header: { id: 's1', isSeeded: false }, live: true, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) }]);
+  const query = incrementalQuery([{ header: { id: 's1', isSeeded: false }, live: true, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) }]);
   const handlers = createHandlers({ get: () => undefined }, { sessionQuery: query, cachePath: null, aggregateTtlMs: 60000 });
   const first = await settled(handlers);
   assert.deepEqual(first.models[0].buckets, [4, 2, 0, 0]);
   assert.equal(query.counts.observations, 1, 'the live session is observed once per scan');
-  assert.equal(query.counts.materializations, 1, 'and its events are read exactly once');
+  assert.equal(query.counts.reads, 1, 'and its events are read through data.readEvents exactly once');
   assert.deepEqual(query.reads, [], 'observing replaces the whole-log read');
   assert.deepEqual(query.listings, [], 'and the one-record-per-event listing before it');
   assert.equal(query.counts.released, query.counts.observations, 'every observation is handed back');
@@ -378,20 +378,20 @@ test('a live session is observed once instead of listed and then read', async ()
 
 test('a live session that has not grown is never materialized again', async () => {
   const session = { header: { id: 's1', isSeeded: false }, live: true, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) };
-  const query = observingQuery([session]);
+  const query = incrementalQuery([session]);
   const handlers = createHandlers({ get: () => undefined }, { sessionQuery: query, cachePath: null, aggregateTtlMs: 60000 });
   await settled(handlers);
   const second = await settled(handlers, { force: true });
   assert.equal(second.scope.reused, 1);
   assert.equal(second.scope.read, 0);
-  assert.equal(query.counts.materializations, 1, 'the second scan must not touch the log at all');
+  assert.equal(query.counts.reads, 1, 'the second scan must not read the log at all');
   assert.equal(query.counts.released, query.counts.observations, 'reusing still hands the observation back');
   assert.deepEqual(query.reads, []);
 });
 
 test('a grown live log replaces its own buckets through the observation', async () => {
   const session = { header: { id: 's1', isSeeded: false }, live: true, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) };
-  const query = observingQuery([session]);
+  const query = incrementalQuery([session]);
   const handlers = createHandlers({ get: () => undefined }, { sessionQuery: query, cachePath: null, aggregateTtlMs: 60000 });
   await settled(handlers);
   session.events = session.events.concat([
@@ -401,13 +401,14 @@ test('a grown live log replaces its own buckets through the observation', async 
   ]);
   const grown = await settled(handlers, { force: true });
   assert.equal(grown.scope.read, 1);
-  assert.deepEqual(grown.models[0].buckets, [10, 5, 0, 0], 'the whole live log is folded, never a delta');
-  assert.equal(query.counts.materializations, 2, 'a grown log is read once more');
+  assert.deepEqual(grown.models[0].buckets, [10, 5, 0, 0], 'the delta grows the previous fold');
+  assert.equal(query.counts.reads, 2, 'a grown log is read once more');
+  assert.deepEqual(query.calls[1], [4, null], 'only events after the last folded seq are read');
   assert.deepEqual(query.reads, [], 'still no whole-log read through readSession');
 });
 
 test('a live session that cannot be observed fails like any other unreadable log', async () => {
-  const query = observingQuery([
+  const query = incrementalQuery([
     { header: { id: 'ok', isSeeded: false }, live: true, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) },
     { header: { id: 'gone', isSeeded: false }, live: true, inheritedEventCount: 0, events: [] },
   ]);
@@ -423,6 +424,28 @@ test('a live session that cannot be observed fails like any other unreadable log
   assert.equal(payload.scope.failedSessions[0].error, 'Error: session "gone" not found');
   assert.deepEqual(payload.models[0].buckets, [4, 2, 0, 0], 'one unobservable session must not lose the rest');
   assert.equal(query.counts.released, query.counts.observations);
+});
+
+test('an observation without data.readEvents falls back to readSession, never the deprecated events array', async () => {
+  const session = { header: { id: 's1', isSeeded: false }, live: true, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) };
+  const query = stubQuery([session]);
+  let materialized = 0;
+  let released = 0;
+  query.observeSession = async () => ({
+    source: 'live',
+    header: session.header,
+    inheritedEventCount: 0,
+    cursor: session.events.length - 1,
+    get events() { materialized += 1; return session.events; },
+    [Symbol.dispose]() { released += 1; },
+  });
+  const handlers = createHandlers({ get: () => undefined }, { sessionQuery: query, cachePath: null, aggregateTtlMs: 60000 });
+  const payload = await settled(handlers);
+  assert.deepEqual(payload.models[0].buckets, [4, 2, 0, 0], 'the ordinary readSession path still counts the log');
+  assert.equal(materialized, 0, 'the deprecated observation.events array must not be touched');
+  assert.equal(released, 1, 'the unusable observation is released');
+  assert.deepEqual(query.reads, ['s1'], 'the fallback is the whole-log readSession path');
+  handlers.stop();
 });
 
 test('a press waits briefly for its own scan; a plain read never waits', async () => {
@@ -493,27 +516,25 @@ test('a press waits briefly for its own scan; a plain read never waits', async (
  */
 test('cached platform totals are read without touching a log', () => {
   const header = { version: 4, id: 's1', createdAt: 1789000000000, cwd: 'C:/w', isSeeded: false };
-  const rows = { tokenUsage: { ver: 2, seq: 17222, val: { totals: { uncachedInputTokens: 10, outputTokens: 4, cacheReadTokens: 300, cacheWriteTokens: 1 }, last: null } } };
   const asked = [];
-  const projectionCache = {
-    recordFor: (id, identity) => {
-      asked.push({ id, identity });
-      return { identity, rows };
+  const projections = {
+    getProjectionsFromCache: (given, keys, options) => {
+      asked.push({ given, keys, options });
+      return {
+        asOfSeq: 17222,
+        values: { tokenUsage: { uncachedInputTokens: 10, outputTokens: 4, cacheReadTokens: 300, cacheWriteTokens: 1 } },
+        meta: {},
+      };
     },
   };
-  const projections = {
-    viewCheckpoint: (given, keys) => (given === rows && keys.includes('tokenUsage')
-      ? { tokenUsage: { uncachedInputTokens: 10, outputTokens: 4, cacheReadTokens: 300, cacheWriteTokens: 1 } }
-      : {}),
-  };
 
-  const usage = readCachedUsage(projectionCache, projections, [header]);
+  const usage = readCachedUsage(projections, [header]);
   assert.deepEqual([...usage.keys()], ['s1']);
   assert.deepEqual(usage.get('s1').buckets, [10, 4, 300, 1], 'the platform\u2019s four buckets come back in the panel\u2019s order');
   assert.equal(usage.get('s1').seq, 17222, 'the row watermark travels with the value so a caller can judge staleness');
-  // The identity the cache matches on is the lifecycle, and it comes from the
-  // listed header alone — no stat, no open, no read.
-  assert.deepEqual(asked[0].identity, { formatVersion: 4, createdAt: 1789000000000, cwd: 'C:/w', isSeeded: false, inheritedEventCount: 0 });
+  assert.equal(asked[0].given, header, 'the listed header is passed straight to the public cache read');
+  assert.deepEqual(asked[0].keys, ['tokenUsage']);
+  assert.deepEqual(asked[0].options, { acceptLowerFormatVersion: true });
 });
 
 /**
@@ -538,7 +559,7 @@ test('the registry zero-I/O read answers the totals on its own', () => {
     },
   };
 
-  const usage = readCachedUsage(undefined, projections, [header]);
+  const usage = readCachedUsage(projections, [header]);
   assert.deepEqual([...usage.keys()], ['s1'], 'no cache service is needed for this read');
   assert.deepEqual(usage.get('s1').buckets, [10, 4, 300, 1]);
   assert.equal(usage.get('s1').seq, 4242, 'the row position travels as the change marker');
@@ -558,27 +579,9 @@ test('a forked session keeps its own usage instead of the inherited prefix', () 
       calls += 1;
       return { asOfSeq: 9, values: { tokenUsage: { uncachedInputTokens: 1, outputTokens: 1, cacheReadTokens: 1, cacheWriteTokens: 0 } }, meta: {} };
     },
-    viewCheckpoint: () => ({}),
   };
-  const projectionCache = { recordFor: () => undefined };
-  assert.equal(readCachedUsage(projectionCache, projections, [header]).size, 0, 'a seeded session is not answered from its platform row');
+  assert.equal(readCachedUsage(projections, [header]).size, 0, 'a seeded session is not answered from its platform row');
   assert.equal(calls, 0, 'and the read is not even attempted');
-});
-
-/**
- * The modern read is preferred, but the record lookup stays as the pre-0.3.0 path: the
- * plugin still supports harnesses where only that path exists.
- */
-test('the supported read wins when both paths are available', () => {
-  const header = { version: 4, id: 's1', createdAt: 1789000000000, isSeeded: false };
-  const rows = { tokenUsage: { ver: 2, seq: 1, val: { totals: { uncachedInputTokens: 1, outputTokens: 1, cacheReadTokens: 1, cacheWriteTokens: 0 }, last: null } } };
-  const projections = {
-    getProjectionsFromCache: () => ({ asOfSeq: 7, values: { tokenUsage: { uncachedInputTokens: 20, outputTokens: 2, cacheReadTokens: 200, cacheWriteTokens: 0 } }, meta: {} }),
-    viewCheckpoint: () => ({ tokenUsage: { uncachedInputTokens: 1, outputTokens: 1, cacheReadTokens: 1, cacheWriteTokens: 0 } }),
-  };
-  const usage = readCachedUsage({ recordFor: () => ({ rows }) }, projections, [header]);
-  assert.deepEqual(usage.get('s1').buckets, [20, 2, 200, 0], 'the registry view answers, not the raw row');
-  assert.equal(usage.get('s1').seq, 7);
 });
 
 /**
@@ -655,15 +658,15 @@ test('the event hub streams frames and forgets closed panels', () => {
 test('the cached path degrades to nothing rather than failing a scan', () => {
   const header = { version: 4, id: 's1', createdAt: 1, isSeeded: false };
   // No services at all: an older composition simply has no fast path.
-  assert.equal(readCachedUsage(undefined, undefined, [header]).size, 0);
-  assert.equal(readCachedUsage(null, null, [header]).size, 0);
-  // A service shaped differently, a throwing lookup, a missing row, a row the
-  // registry refuses to view: every one of them means "fall back to the log".
-  assert.equal(readCachedUsage({}, { viewCheckpoint: () => ({}) }, [header]).size, 0);
-  assert.equal(readCachedUsage({ recordFor: () => { throw new Error('boom'); } }, { viewCheckpoint: () => ({}) }, [header]).size, 0);
-  assert.equal(readCachedUsage({ recordFor: () => undefined }, { viewCheckpoint: () => ({}) }, [header]).size, 0);
-  assert.equal(readCachedUsage({ recordFor: () => ({ rows: {} }) }, { viewCheckpoint: () => { throw new Error('bad row'); } }, [header]).size, 0);
-  assert.equal(readCachedUsage({ recordFor: () => ({ rows: {} }) }, { viewCheckpoint: () => ({}) }, [header]).size, 0);
+  assert.equal(readCachedUsage(undefined, [header]).size, 0);
+  assert.equal(readCachedUsage(null, [header]).size, 0);
+  // A service shaped differently, a throwing read, a missing value or a null
+  // snapshot: every one of them means "fall back to the log".
+  assert.equal(readCachedUsage({}, [header]).size, 0);
+  assert.equal(readCachedUsage({ getProjectionsFromCache: () => { throw new Error('boom'); } }, [header]).size, 0);
+  assert.equal(readCachedUsage({ getProjectionsFromCache: () => null }, [header]).size, 0);
+  assert.equal(readCachedUsage({ getProjectionsFromCache: () => ({ asOfSeq: 1, values: {} }) }, [header]).size, 0);
+  assert.equal(readCachedUsage({ getProjectionsFromCache: () => ({ asOfSeq: 1, values: { tokenUsage: {} } }) }, [header]).size, 0);
 });
 
 test('a cached total reconciles the fold, so the panel agrees with the platform', () => {
@@ -691,17 +694,16 @@ test('a cached total reconciles the fold, so the panel agrees with the platform'
 test('a cached total rescues a session whose log cannot be read', async () => {
   const session = { header: { id: 's1', isSeeded: false }, unreadable: true, inheritedEventCount: 0, events: [] };
   const query = stubQuery([session]);
-  const projectionCache = {
-    recordFor: () => ({
-      rows: { tokenUsage: { ver: 2, seq: 42, val: { totals: {}, last: null } } },
-    }),
-  };
   const projections = {
-    viewCheckpoint: () => ({ tokenUsage: { uncachedInputTokens: 5, outputTokens: 3, cacheReadTokens: 700, cacheWriteTokens: 0 } }),
+    getProjectionsFromCache: () => ({
+      asOfSeq: 42,
+      values: { tokenUsage: { uncachedInputTokens: 5, outputTokens: 3, cacheReadTokens: 700, cacheWriteTokens: 0 } },
+      meta: {},
+    }),
   };
   const handlers = createHandlers(
     { get: () => undefined },
-    { sessionQuery: query, sessionProjectionCache: projectionCache, sessionProjections: projections, cachePath: null, aggregateTtlMs: 0 },
+    { sessionQuery: query, sessionProjections: projections, cachePath: null, aggregateTtlMs: 0 },
   );
   const payload = await settled(handlers);
   // The query service refuses this log, but the platform can still account for
@@ -733,23 +735,16 @@ test('a session parked on its platform total is re-visited, and its total is rig
     big: { uncachedInputTokens: 1000, outputTokens: 200, cacheReadTokens: 5000, cacheWriteTokens: 0 },
     small: { uncachedInputTokens: 10, outputTokens: 2, cacheReadTokens: 30, cacheWriteTokens: 0 },
   };
-  const perId = (id) => (totals[id] === undefined
-    ? undefined
-    : { identity: { formatVersion: 4 }, rows: { tokenUsage: { ver: 2, seq: 99, val: { totals: {}, last: null } } } });
-  // The registry views a row for whichever session the cache was just asked about.
-  let asked = 'big';
-  const projectionCache = {
-    recordFor: (id) => {
-      asked = id;
-      return perId(id);
-    },
+  const projections = {
+    getProjectionsFromCache: (header) => (totals[header.id] === undefined
+      ? undefined
+      : { asOfSeq: 99, values: { tokenUsage: totals[header.id] }, meta: {} }),
   };
-  const projections = { viewCheckpoint: () => ({ tokenUsage: totals[asked] }) };
 
   // One decode per scan, so the first scan places one session and parks the other.
   const handlers = createHandlers(
     { get: () => undefined },
-    { sessionQuery: query, sessionProjectionCache: projectionCache, sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000, maxDecodesPerScan: 1 },
+    { sessionQuery: query, sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000, maxDecodesPerScan: 1 },
   );
   const first = await settled(handlers);
   assert.equal(first.scope.read, 1, 'the decode budget admits one session');
@@ -799,18 +794,17 @@ test('a second deferral keeps the tokens recorded since the last placement', asy
     big: { uncachedInputTokens: 1000, outputTokens: 200, cacheReadTokens: 5000, cacheWriteTokens: 0 },
   };
   let seq = 10;
-  let asked = 'big';
-  const projectionCache = {
-    recordFor: (id) => {
-      asked = id;
-      return { identity: { formatVersion: 4 }, rows: { tokenUsage: { ver: 2, seq, val: { totals: {}, last: null } } } };
-    },
+  const projections = {
+    getProjectionsFromCache: (header) => ({
+      asOfSeq: seq,
+      values: { tokenUsage: totals[header.id] },
+      meta: {},
+    }),
   };
-  const projections = { viewCheckpoint: () => ({ tokenUsage: totals[asked] }) };
   const handlers = createHandlers(
     { get: () => undefined },
     {
-      sessionQuery: query, sessionProjectionCache: projectionCache, sessionProjections: projections,
+      sessionQuery: query, sessionProjections: projections,
       cachePath: null, aggregateTtlMs: 60_000, splitBudgetMs: 30,
     },
   );
@@ -1130,18 +1124,17 @@ test('a scan that leaves work behind queues the next round by itself', async () 
       cacheWriteTokens: 0,
     };
   }
-  let asked = 's1';
-  const perId = (id) => (totals[id] === undefined
-    ? undefined
-    : { identity: { formatVersion: 4 }, rows: { tokenUsage: { ver: 2, seq: 42, val: { totals: {}, last: null } } } });
-  const projectionCache = { recordFor: (id) => { asked = id; return perId(id); } };
-  const projections = { viewCheckpoint: () => ({ tokenUsage: totals[asked] }) };
+  const projections = {
+    getProjectionsFromCache: (header) => (totals[header.id] === undefined
+      ? undefined
+      : { asOfSeq: 42, values: { tokenUsage: totals[header.id] }, meta: {} }),
+  };
   const query = stubQuery(sessions);
 
   const handlers = createHandlers(
     { get: () => undefined },
     {
-      sessionQuery: query, sessionProjectionCache: projectionCache, sessionProjections: projections,
+      sessionQuery: query, sessionProjections: projections,
       cachePath: null, aggregateTtlMs: 60_000, maxDecodesPerScan: 1, catchUpDelayMs: 1,
     },
   );
@@ -1310,21 +1303,16 @@ test('each successful catch-up round broadcasts to open panels', async () => {
       cacheWriteTokens: 0,
     };
   }
-  let asked = 's1';
-  const projectionCache = {
-    recordFor: (id) => {
-      asked = id;
-      return totals[id] === undefined
-        ? undefined
-        : { identity: { formatVersion: 4 }, rows: { tokenUsage: { ver: 2, seq: 42, val: { totals: {}, last: null } } } };
-    },
+  const projections = {
+    getProjectionsFromCache: (header) => (totals[header.id] === undefined
+      ? undefined
+      : { asOfSeq: 42, values: { tokenUsage: totals[header.id] }, meta: {} }),
   };
-  const projections = { viewCheckpoint: () => ({ tokenUsage: totals[asked] }) };
   let published = 0;
   const handlers = createHandlers(
     { get: () => undefined },
     {
-      sessionQuery: stubQuery(sessions), sessionProjectionCache: projectionCache, sessionProjections: projections,
+      sessionQuery: stubQuery(sessions), sessionProjections: projections,
       cachePath: null, aggregateTtlMs: 60_000,
       maxDecodesPerScan: 1, catchUpDelayMs: 1, onPublished: () => { published += 1; },
     },
@@ -1510,36 +1498,32 @@ test('a session created while the host is running is folded whatever the budget 
 
 
 /**
- * The stored `tokenUsage` row is read directly, because no wire view serves it.
+ * A session whose log cannot be read is still counted from the public cache view.
  *
- * `viewCheckpoint` only serves units that declare a `wire` view, and `tokenUsage`
- * declares none — verified in the installed source — so the plugin's platform-total
- * source silently yielded nothing. The row is still stored (`{ver, seq, val}` with
- * `val = {totals, last}`), so it is read from there. Without this, a session whose log
- * cannot be read contributes nothing at all even though the platform can still account
- * for it, which is the one failure a lifetime figure must not have.
+ * The registry returns `tokenUsage` through its wire view; no storage row is parsed.
+ * Without the cached total, such a session would contribute nothing at all even though
+ * the platform can still account for it — the one failure a lifetime figure must not have.
  */
-test('a session whose log cannot be read is still counted, from its stored row', async () => {
+test('a session whose log cannot be read is still counted from the public cache', async () => {
   const header = { id: 's1', isSeeded: false, version: 5, createdAt: 1789000000000 };
   const query = stubQuery([{ header, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) }]);
   // No marker available, so the log is unreachable and only the row can answer.
   query.listEvents = async () => { throw new Error('log unreadable'); };
-  const projectionCache = {
-    // The service's record read. (Its public `cachedSnapshot` is built on the same
-    // wire-gated `viewCheckpoint`, so it cannot serve `tokenUsage` either — which is
-    // why the row is parsed rather than viewed.)
-    recordFor: () => ({
-      identity: { formatVersion: 5 },
-      rows: {
-        tokenUsage: { ver: 2, seq: 42, val: { totals: { uncachedInputTokens: 700, outputTokens: 70, cacheReadTokens: 7000, cacheWriteTokens: 0 }, last: null } },
-      },
-    }),
+  const projections = {
+    getProjectionsFromCache: (given, keys, options) => {
+      assert.equal(given, header, 'the session header is the public cache lookup');
+      assert.deepEqual(keys, ['tokenUsage']);
+      assert.deepEqual(options, { acceptLowerFormatVersion: true });
+      return {
+        asOfSeq: 42,
+        values: { tokenUsage: { uncachedInputTokens: 700, outputTokens: 70, cacheReadTokens: 7000, cacheWriteTokens: 0 } },
+        meta: {},
+      };
+    },
   };
-  // A registry whose wire-gated view serves nothing for this key, as the real one does.
-  const projections = { viewCheckpoint: () => ({}) };
   const handlers = createHandlers(
     { get: () => undefined },
-    { sessionQuery: query, sessionProjectionCache: projectionCache, sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000 },
+    { sessionQuery: query, sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000 },
   );
   const payload = await settled(handlers);
   assert.deepEqual(
@@ -1629,14 +1613,9 @@ test('usage recorded for an archived session is recovered from the store', async
     live: { uncachedInputTokens: 10, outputTokens: 2, cacheReadTokens: 30, cacheWriteTokens: 0 },
     archived: { uncachedInputTokens: 700, outputTokens: 70, cacheReadTokens: 35000, cacheWriteTokens: 0 },
   };
-  let asked = 'live';
-  const projectionCache = {
-    recordFor: (id) => {
-      asked = id;
-      return { identity: { formatVersion: 4 }, rows: { tokenUsage: { ver: 2, seq: 40, val: { totals: {}, last: null } } } };
-    },
+  const projections = {
+    getProjectionsFromCache: (header) => ({ asOfSeq: 40, values: { tokenUsage: totals[header.id] }, meta: {} }),
   };
-  const projections = { viewCheckpoint: () => ({ tokenUsage: totals[asked] }) };
   // The store still holds the archived session; the listing does not.
   const persistence = { list: async () => [{ header: archived.header }, { header: visible.header }] };
 
@@ -1649,7 +1628,7 @@ test('usage recorded for an archived session is recovered from the store', async
   };
   const handlers = createHandlers(
     ctx,
-    { sessionQuery: query, sessionProjectionCache: projectionCache, sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000 },
+    { sessionQuery: query, sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000 },
   );
   const first = await settled(handlers);
   assert.equal(first.scope.archived, 1, 'the archived session is recovered from the store');
@@ -1810,57 +1789,24 @@ test('a press after a quiet period rescans instead of reusing the last scan', as
 });
 
 /**
- * A sessionQuery stub whose sessions are reachable through `observeSession`,
- * like the real service.
+ * A query stub whose live observations expose `data.readEvents`, the read face that
+ * replaced the deprecated `events` array. `calls` records every (fromSeq) asked for.
+ * `counts` tracks observations, reads through that face, and released handles.
  *
- * `counts.materializations` counts reads of the lazily published event array,
- * which is what makes "the cache never touched that log" a provable claim rather
- * than an assumption; `counts.released` counts the observations handed back.
- *
- * @param sessions - in-memory session table, same shape as {@link stubQuery}.
- * @returns the stub plus a `counts` record.
+ * @param sessions - in-memory session table.
+ * @returns the stub, with the read log in `calls` and counts in `counts`.
  */
-function observingQuery(sessions) {
+function incrementalQuery(sessions) {
   const query = stubQuery(sessions);
-  const counts = { observations: 0, materializations: 0, released: 0 };
+  const calls = [];
+  const counts = { observations: 0, reads: 0, released: 0 };
+  query.calls = calls;
   query.counts = counts;
   query.observeSession = async (id) => {
     const session = sessions.find((entry) => entry.header.id === id);
     if (session === undefined) throw new Error('unknown session');
     const events = session.events;
-    let published;
     counts.observations += 1;
-    return {
-      source: 'live',
-      header: session.header,
-      inheritedEventCount: session.inheritedEventCount,
-      cursor: events.length === 0 ? -1 : events.length - 1,
-      get events() {
-        counts.materializations += 1;
-        published ??= events.slice();
-        return published;
-      },
-      [Symbol.dispose]() { counts.released += 1; },
-    };
-  };
-  return query;
-}
-
-/**
- * A query stub whose live observations expose `data.readEvents`, the read face that
- * replaced the deprecated `events` array. `calls` records every (fromSeq) asked for.
- *
- * @param sessions - in-memory session table.
- * @returns the stub, with the read log in `calls`.
- */
-function incrementalQuery(sessions) {
-  const query = stubQuery(sessions);
-  const calls = [];
-  query.calls = calls;
-  query.observeSession = async (id) => {
-    const session = sessions.find((entry) => entry.header.id === id);
-    if (session === undefined) throw new Error('unknown session');
-    const events = session.events;
     const observation = {
       source: 'live',
       header: session.header,
@@ -1868,12 +1814,13 @@ function incrementalQuery(sessions) {
       cursor: events.length === 0 ? -1 : events.length - 1,
       data: {
         readEvents: async (fromSeq, toSeqExclusive) => {
+          counts.reads += 1;
           calls.push([fromSeq === undefined ? 0 : fromSeq, toSeqExclusive === undefined ? null : toSeqExclusive]);
           const start = fromSeq === undefined ? 0 : fromSeq;
           return events.slice(start, toSeqExclusive === undefined ? events.length : toSeqExclusive);
         },
       },
-      [Symbol.dispose]() {},
+      [Symbol.dispose]() { counts.released += 1; },
     };
     // The deprecated array must not be touched on this path: reading it would both
     // break the deprecation contract and defeat the point of the incremental read.
@@ -2413,7 +2360,6 @@ test('a deleted session is merged after the grace period, and a restored one is 
     const options = {
       sessionQuery: query,
       sessionPersistence: persistence,
-      sessionProjectionCache: {},
       sessionProjections: {},
       cachePath,
       // A TTL of 0 would make every poll below start another scan, so polling for
@@ -2509,7 +2455,6 @@ test('an archived session stays a row of its own, even after the grace period', 
     const options = {
       sessionQuery: query,
       sessionPersistence: persistence,
-      sessionProjectionCache: {},
       sessionProjections: {},
       cachePath,
       aggregateTtlMs: 0,
@@ -2551,7 +2496,6 @@ test('a failed store listing never starts a deletion countdown', async () => {
     const options = {
       sessionQuery: query,
       sessionPersistence: persistence,
-      sessionProjectionCache: {},
       sessionProjections: {},
       cachePath,
       aggregateTtlMs: 0,
@@ -2592,25 +2536,24 @@ test('a deferral never freezes an empty pre-usage fold onto a later platform tot
   const sub = { header: { id: 'sub', isSeeded: false, version: 4, createdAt: T }, live: true, inheritedEventCount: 0, events: early };
   const slow = { header: { id: 'slow', isSeeded: false, version: 4, createdAt: T }, inheritedEventCount: 0, events: sessionEvents('m', usage(10, 2, 0, 0), T) };
   const sessions = [sub];
-  const query = observingQuery(sessions);
+  const query = incrementalQuery(sessions);
   const totals = {
     sub: { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
     slow: { uncachedInputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0 },
   };
   const seqOf = { sub: 10, slow: 2 };
-  let asked = 'sub';
-  const projectionCache = {
-    recordFor: (id) => {
-      asked = id;
-      return { identity: { formatVersion: 4 }, rows: { tokenUsage: { ver: 2, seq: seqOf[id], val: { totals: {}, last: null } } } };
-    },
+  const projections = {
+    getProjectionsFromCache: (header) => ({
+      asOfSeq: seqOf[header.id],
+      values: { tokenUsage: totals[header.id] },
+      meta: {},
+    }),
   };
-  const projections = { viewCheckpoint: () => ({ tokenUsage: totals[asked] }) };
   // One decode per scan: enough for the first scan (the live session is observed, not
   // decoded) but the new cold session uses it up before the subagent is reached.
   const handlers = createHandlers(
     { get: () => undefined },
-    { sessionQuery: query, sessionProjectionCache: projectionCache, sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000, maxDecodesPerScan: 1 },
+    { sessionQuery: query, sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000, maxDecodesPerScan: 1 },
   );
   const first = await settled(handlers);
   assert.equal(first.scope.read, 1, 'the live subagent is read on the first scan, before it has billed anything');

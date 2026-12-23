@@ -75,12 +75,13 @@ dsh plugin --profile web add github:mathangler/dsh-token-stats
 按与该 section 相同的 id 取我们注册的图形，取不到才回落到齿轮。注册的图形是 16×16 网格上
 的柱状图（`stroke: currentColor`，随行的常态/悬停/选中色自动变化），几何尺寸是**实测**
 对齐的：同列官方图标的墨盒平均 12.25 × 12.39、起点约 (1.9, 2.0)，本图形为 12.4 × 12.1、
-起点 (1.8, 2.1)。旧宿主若没有这个槽位，才走原来的 DOM 兜底（打标记 + CSS mask），且两条
-路径不会互相覆盖。
+起点 (1.8, 2.1)。只走这个公开槽位，不监听或标记宿主导航 DOM；宿主没有该槽位时显示其默认
+齿轮图标，其余功能不受影响。
 
 刷新会立即返回，并在后台重新扫描，这期间屏幕上保留原有数字。宿主的
-`sessionQuery` 提供 `observeSession` 时，正在运行的会话通过该观测读取；不提供时
-插件依然可用，只是改为整份读取会话日志。
+`sessionQuery` 提供 `observeSession` 且观测带 `data.readEvents` 时，正在运行的会话通过该
+公开读面增量折叠；旧观测没有 `data.readEvents` 时释放它并改走 `readSession` 整份读取，
+绝不读取已弃用的 `observation.events`。不提供 `observeSession` 时同样仍可用。
 
 要更新已安装的副本，必须先移除再安装 —— spec 不变时 pnpm 不会重新解析 git HEAD：
 
@@ -179,14 +180,12 @@ Harness 只把 token 用量记录在一种持久事件上：`assistant/message` 
 所以**少读一点日志省不到钱**（解码不可避免，而且高两个数量级），但**不打开日志能省掉全部
 成本**。下面每一条策略都是从这个事实推出来的。
 
-* **首先读平台的 `tokenUsage` 投影** —— 但不是走它的 **view**。`dsh-token-meter` 注册了
-  投影单元，`dsh-session-projection-cache` 在每个 turn 边界把它落盘检查点。也就是说**平台早就
-  把每个会话的 provider 上报总量折叠并存好了**。但通过注册表那套"受支持"的读法取不回来：
-  `viewCheckpoint`（以及建立在它之上的 `cachedSnapshot`）只服务声明了 `wire` view 的单元，而
-  `tokenUsage` 没有声明 —— 实测对这个 key 它们什么都不返回，可磁盘上的行是完整的。那一行是
-  文档化的 `ProjectionCheckpointRow`（`{ ver, seq, val }`，`val` 为 `{ totals, last }`），所以
-  直接读它并做形状校验。**这正是"日志读不出来的会话仍然按平台总量计入"的依据** —— 否则它会
-  从一个平台还算得出来的「累计用量」里凭空消失。
+* **首先通过公开缓存读面读平台的 `tokenUsage` 投影**：`dsh-token-meter` 注册了投影单元，
+  `dsh-session-projection-cache` 把它落盘检查点，平台早已把每个会话的 provider 上报总量
+  折叠好。插件只调用公开的 `sessionProjections.getProjectionsFromCache(header, ['tokenUsage'],
+  { acceptLowerFormatVersion: true })` 读取已发布的四个总量字段；不调用私有 `recordFor`、
+  `viewCheckpoint`，也不解析存储行内部结构。宿主没有这个公开方法时不启用快速路径，扫描会
+  照常折叠日志；能读出缓存总量时，即使某个会话日志不可读也仍按平台总量计入。
 * **请求路径上永不解码日志**：请求只答宿主已经维护好的状态。刚启动的宿主收到第一个请求时，
   以前会**阻塞**等完一整轮扫描 —— 实测 4 秒的列表要 4014 毫秒、9 秒的要 9014 毫秒，而这
   恰好是用户正盯着看的时刻。现在它立刻回「正在预热」，让面板自己补拉。
@@ -240,7 +239,8 @@ Harness 只把 token 用量记录在一种持久事件上：`assistant/message` 
   revision 里并在下一轮自动补上；每轮扫描（含后台补扫）成功后才广播。60 秒定时器执行安静的强制
   对账；SSE 未 OPEN 或断开时可见页面每 12 秒强制轮询，重连后再强制对账一次。模型显示名最多让
   一次扫描等 1.5 秒；内容没变的 rollup 不再重写。实时路径也不再读
-  0.3.0-rc.2 已标弃用的 `observation.events`（只在没有 `data.readEvents` 的旧宿主上回退）。
+  0.3.0-rc.2 已标弃用的 `observation.events` 了；旧宿主只提供该数组时，插件释放观测并改走
+  `readSession` 整份读取，功能仍可用。
 * **「效率」卡片回答"这活儿值不值"**：每天多带轮次、步数、模型与工具的墙钟时间 —— 和它的
     token 来自同一次日志读取。这张卡是**独立的设置区块**，自带范围（**默认今日**，也可选近 7 天 / 30 /
     90 / 今年 / 全部），给出四个圆角框（每轮用量、每轮耗时、工具占比、每轮步数）、两条构成条
@@ -252,11 +252,10 @@ Harness 只把 token 用量记录在一种持久事件上：`assistant/message` 
     说不出"上周二用了 40 分钟"。算不出的天（有用量但没有已完成的轮次，或这一天的分布只来自
     平台总量）会**从均值中排除并标注**，绝不当成 0 混进平均值。本机实测：中位一天 11 轮、
     每轮 1770 万 token（其中 97.5% 是缓存读上下文）、43% 的墙钟时间花在工具上。
-* **平台总量改走它支持的读取入口**：0.3.0 把 `sessionProjections.viewCheckpoint` 换成了
-  `getProjectionsFromCache(header, keys, { acceptLowerFormatVersion })`，并给 `tokenUsage`
-  单元加了 wire view —— 现在拿到的是**已发布的四个总量字段**，而不是自己去解释一行存储。
-  旧的记录查找保留为 0.3.0 之前的路径。两条路径在同一份真实语料（112 个会话）上并排跑过：
-  **每个会话逐 token 一致**，fork 会话两条路径都跳过，因此口径没有任何变化。
+* **平台总量只走公开读取入口**：使用 `getProjectionsFromCache(header, keys,
+  { acceptLowerFormatVersion })` 的 wire view，拿到**已发布的四个总量字段**。私有
+  `projectionCache.recordFor` 与已移除的 `viewCheckpoint` 兜底已删除；旧宿主缺少公开方法时
+  退回日志折叠，不限制插件可运行的 DSH 版本，也不依赖未公开的存储结构。
 * **面板在"记账"时更新，而且不会被滞后的 checkpoint 拖住**：宿主在 `sessionProjections`
   服务就绪后（`ctx.inject`，避免启动竞态）订阅 `onChanged`；每次 `tokenUsage` 变化都记下该会话的
   实时总量与事件 seq，并推进 dirty revision。700ms 合并后的扫描对活跃会话按实时总量做增量折叠，

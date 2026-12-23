@@ -117,9 +117,9 @@ under the same id as the section, falling back to its gear only when nothing mat
 The registered glyph is a bar chart on a 16-unit grid, `stroke: currentColor` so the
 row's normal, hover and selected colours come for free, and its geometry was measured
 against the shipped icons beside it (average ink box 12.25 × 12.39 from about
-(1.9, 2.0); this one is 12.4 × 12.1 from (1.8, 2.1)). A shell without that seat — and
-therefore without any way to hand a third-party section its own glyph — still gets the
-older DOM fallback, and the two paths cannot override each other.
+(1.9, 2.0); this one is 12.4 × 12.1 from (1.8, 2.1)). This uses only the public seat:
+the bundle never observes or marks host navigation DOM. A shell without that seat shows
+its default gear; the plugin's other functions are unaffected.
 
 A refresh answers immediately and keeps the numbers on screen while the rescan
 runs behind it. A harness whose `sessionQuery` offers `observeSession` reads a
@@ -244,18 +244,15 @@ So reading *less* of a log saves nothing — the decode is unavoidable and domin
 two orders of magnitude — while *never opening* one saves everything. Every policy
 below follows from that.
 
-* **The platform's `tokenUsage` projection is the first source** — but not through its
-  *view*. `dsh-token-meter` registers a projection unit and
-  `dsh-session-projection-cache` checkpoints it on every turn boundary, so the harness
-  has *already* folded and stored every session's provider-reported totals. Reading
-  that value back through the registry's supported route does not work, though:
-  `viewCheckpoint` (and `cachedSnapshot`, which is built on it) serve only units that
-  declare a `wire` view, and `tokenUsage` declares none — measured, they return nothing
-  for this key while the row sits on disk complete. The stored row is a documented
-  `ProjectionCheckpointRow` (`{ ver, seq, val }`, `val` being `{ totals, last }`), so the
-  totals are read from it directly and shape-checked. That is what lets a session whose
-  log cannot be read still be counted at its platform total instead of vanishing from a
-  "lifetime" figure the platform can still account for.
+* **The platform's `tokenUsage` projection is the first source, read through its public
+  cache face.** `dsh-token-meter` registers a projection unit and
+  `dsh-session-projection-cache` checkpoints it, so the harness has already folded every
+  session's provider-reported totals. The plugin only calls
+  `sessionProjections.getProjectionsFromCache(header, ['tokenUsage'], { acceptLowerFormatVersion: true })`
+  and reads the four published totals; it never calls private `recordFor`/
+  `viewCheckpoint` or parses raw storage rows. A host without that public method simply
+  has no fast path and folds the logs normally. When cached totals are available, a
+  session whose log cannot be read is still counted at its platform total.
 * **Nothing decodes a log on the request path.** A request is answered from state the
   host already maintains. The first request a freshly booted host receives used to
   *block* for the whole first scan — measured at 4014ms with a 4s listing and 9014ms
@@ -338,9 +335,10 @@ below follows from that.
   only after publishing. The 60-second tick performs a quiet forced reconcile; while the
   SSE stream is not OPEN or errors, the visible panel polls forcibly every 12s, and a
   reconnect forces one reconcile. Model display names may hold a scan for at most 1.5 s,
-  and an unchanged rollup is not rewritten. The live path also avoids the
-  `observation.events` array that 0.3.0-rc.2 marks deprecated, falling back to it only
-  on a harness without `data.readEvents`.
+  and an unchanged rollup is not rewritten. The live path also avoids the deprecated
+  `observation.events` array entirely: an older observation without `data.readEvents` is
+  released and the scan falls back to a whole-log `readSession`, so older harnesses keep
+  working without touching the deprecated surface.
 * **An efficiency card answers "was that work worth it?"** Each day carries its turn and
     step counts and its model/tool wall time, folded from the same log read that produced
     its tokens. The card is its own settings section, with its own range, opening on today — 7 days,
@@ -358,13 +356,12 @@ below follows from that.
     platform total alone — is left out of the averages and reported, never averaged in as
     a zero. Measured here: a median day is 11 turns, 17.7M tokens per turn (97.5% of it
     cache-read context) and 42% of its wall time in tools.
-* **The platform's totals are read through its supported read face.** 0.3.0 replaced
-  `sessionProjections.viewCheckpoint` with `getProjectionsFromCache(header, keys,
-  { acceptLowerFormatVersion })` and gave the `tokenUsage` unit a wire view, so the plugin
-  now gets the four totals in their published shape instead of decoding a storage row.
-  The older record lookup stays as the pre-0.3.0 path. Both were run side by side over a
-  live corpus (112 sessions): every session agreed to the token, and forked sessions were
-  skipped by both, so the accounting boundary is unchanged.
+* **The platform's totals are read only through its public read face.**
+  `getProjectionsFromCache(header, keys, { acceptLowerFormatVersion })` returns the
+  `tokenUsage` wire view, so the plugin gets the four totals in their published shape.
+  The private `projectionCache.recordFor` and removed `viewCheckpoint` fallbacks are
+  gone; a host without the public method falls back to log folding. The plugin does not
+  pin an old DSH version or depend on undocumented storage internals.
 * **The panel updates when usage is recorded, without waiting for the lagging checkpoint.**
   The host subscribes to `sessionProjections.onChanged` once the optional service is
   ready (`ctx.inject`, so startup order cannot silently disable push). Each `tokenUsage`

@@ -149,7 +149,7 @@ test('a left-sidebar entry and its main page share one id', () => {
   assert.equal(sidebars.length, 1, 'exactly one left-sidebar entry');
   const entry = sidebars[0];
   assert.equal(entry.id, 'token-stats');
-  assert.equal(entry.order, 50, 'the default order sits after the Skills / Archived entries at 40');
+  assert.equal(entry.order, 50, 'the default order leaves room below 50 for other entries');
   assert.equal(typeof entry.label, 'function', 'the sidebar label must be a thunk for live locale changes');
   assert.equal(entry.label(), '用量统计');
   assert.equal(entry.component, loaded.mod.__test.components.SectionIcon, 'the sidebar row reuses the bar-chart glyph');
@@ -273,7 +273,7 @@ test('the sidebar row gets its own glyph through the icon seat', () => {
   assert.equal(at16.props.strokeWidth, 1.4);
   assert.equal(String(at16.props.fill), 'none', 'an outline glyph, not a filled one');
   assert.equal(at16.props['aria-hidden'], 'true', 'the row owns the accessible name');
-  assert.ok(at16.props['data-dts-nav-icon'] !== undefined, 'the legacy fallback identifies it by this');
+  assert.equal(at16.props['data-dts-nav-icon'], undefined, 'no DOM-hook marker is needed with the official icon seat');
 
   // It carries real geometry, and honours a different requested size.
   const paths = collectAll(at16).filter((node) => node.type === 'path');
@@ -289,9 +289,8 @@ test('the stylesheet is injected and tied to the fiber', () => {
   assert.equal(loaded.styleTags[0].dataset.plugin, 'dsh-token-stats');
   const css = loaded.styleTags[0].textContent;
   assert.equal(typeof css, 'string');
-  assert.ok(css.includes('button[data-dsh-token-stats-nav] > svg:not([data-dts-nav-icon]){display:none}'),
-    'the legacy nav rule must leave a shell-rendered icon alone');
-  assert.ok(css.includes('mask:url("data:image/svg+xml;utf8,'), 'the legacy glyph must be a mask so it follows state colours');
+  assert.ok(!css.includes('data-dsh-token-stats-nav'), 'the stylesheet carries no host-nav DOM hook');
+  assert.ok(!css.includes('data-dts-nav-icon'), 'the stylesheet does not target a fallback marker');
   const styleEffect = loaded.effects.find((entry) => entry.label.includes('stylesheet'));
   assert.ok(styleEffect !== undefined, 'the style tag must hang on ctx.effect');
   styleEffect.dispose();
@@ -301,21 +300,16 @@ test('the stylesheet is injected and tied to the fiber', () => {
 test('the stylesheet uses theme tokens and no literal colours', () => {
   const loaded = loadClient();
   const css = loaded.styleTags[0].textContent;
-  // The mask data URI carries stroke='black' on purpose: a mask only reads
-  // alpha, and the visible colour comes from background-color:currentColor.
-  const withoutDataUris = css.replace(/url\("data:[^"]*"\)/g, 'url(data-uri)');
-  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(withoutDataUris), 'no hex colours outside the mask');
-  assert.ok(!/\brgba?\(/.test(withoutDataUris), 'no rgb()/rgba() colours');
-  assert.ok(!/[:,]\s*(white|black)\b/i.test(withoutDataUris), 'no named colours');
-  assert.ok(withoutDataUris.includes('var(--dsw-alias-'), 'colours must come from alias tokens');
-  assert.ok(!/[^-]dsw-alias-[a-z0-9-]+\s*:/.test(withoutDataUris.replace(/var\(--dsw-alias-[a-z0-9-]+\)/g, 'TOKEN')), 'no self-declared token names');
+  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(css), 'no hex colours in the stylesheet');
+  assert.ok(!/\brgba?\(/.test(css), 'no rgb()/rgba() colours');
+  assert.ok(!/[:,]\s*(white|black)\b/i.test(css), 'no named colours');
+  assert.ok(css.includes('var(--dsw-alias-'), 'colours must come from alias tokens');
+  assert.ok(!/[^-]dsw-alias-[a-z0-9-]+\s*:/.test(css.replace(/var\(--dsw-alias-[a-z0-9-]+\)/g, 'TOKEN')), 'no self-declared token names');
 });
 
 test('every class name carries the plugin prefix', () => {
   const loaded = loadClient();
-  // The mask data URI embeds xmlns='http://www.w3.org/2000/svg', so it has to be
-  // removed before scanning for class selectors.
-  const css = loaded.styleTags[0].textContent.replace(/url\("data:[^"]*"\)/g, 'url(data-uri)');
+  const css = loaded.styleTags[0].textContent;
   const classes = [...css.matchAll(/\.([a-zA-Z][\w-]*)/g)].map((match) => match[1]);
   assert.ok(classes.length > 20, 'the stylesheet should declare the panel classes');
   for (const name of classes) {
@@ -323,58 +317,17 @@ test('every class name carries the plugin prefix', () => {
   }
 });
 
-test('the nav row is marked synchronously from the mutation that inserted it', () => {
+test('the settings icon relies only on the official icon slot, with no DOM observer fallback', () => {
   const loaded = loadClient();
-  assert.equal(loaded.observers.length, 1, 'an observer must actually be created');
-  const row = loaded.fake('用量统计');
-  const container = makeElement('div', loaded.scans);
-  container.querySelectorAll = () => { loaded.scans.subtree += 1; return [row]; };
-
-  const subtreeScansBefore = loaded.scans.subtree;
-  const docScansBefore = loaded.scans.doc;
-  loaded.fire([{ addedNodes: [container] }]);
-
-  assert.ok(row.hasAttribute('data-dsh-token-stats-nav'), 'the row must be marked by the observer callback');
-  assert.equal(loaded.scans.subtree, subtreeScansBefore + 1, 'the callback must scan the inserted subtree');
-  assert.equal(loaded.scans.doc, docScansBefore, 'the mount path must not walk the whole document');
-});
-
-test('steady state short-circuits without scanning', () => {
-  const loaded = loadClient();
-  const row = loaded.fake('用量统计');
-  const container = makeElement('div', loaded.scans);
-  container.querySelectorAll = () => { loaded.scans.subtree += 1; return [row]; };
-  loaded.fire([{ addedNodes: [container] }]);
-
-  const subtreeScans = loaded.scans.subtree;
-  const docScans = loaded.scans.doc;
-  for (let i = 0; i < 50; i += 1) {
-    loaded.fire([{ addedNodes: [makeElement('div', loaded.scans)] }]);
-  }
-  assert.equal(loaded.scans.subtree, subtreeScans, 'a marked row must make the hot path exit immediately');
-  assert.equal(loaded.scans.doc, docScans, 'steady state must not scan the document');
-});
-
-test('a label inserted as a text node still marks its row', () => {
-  const loaded = loadClient();
-  const row = makeElement('button', loaded.scans);
-  row.firstElementChild = makeElement('svg', loaded.scans);
-  row.textContent = '';
-  const text = { nodeType: 3, parentNode: row };
-  loaded.fire([{ addedNodes: [text] }]);
-  assert.ok(!row.hasAttribute('data-dsh-token-stats-nav'), 'an unlabelled row is not ours');
-
-  row.textContent = '用量统计';
-  loaded.fire([{ addedNodes: [{ nodeType: 3, parentNode: row }] }]);
-  assert.ok(row.hasAttribute('data-dsh-token-stats-nav'), 'a text-node label must resolve to its enclosing button');
-});
-
-test('the observer and its backstop timer are disposed with the fiber', () => {
-  const loaded = loadClient();
-  const navEffect = loaded.effects.find((entry) => entry.label.includes('nav glyph'));
-  assert.ok(navEffect !== undefined);
-  navEffect.dispose();
-  assert.equal(loaded.observers[0].disconnected, true, 'the observer must be disconnected');
+  assert.equal(loaded.observers.length, 0, 'no MutationObserver watches the host DOM');
+  assert.equal(loaded.effects.some((entry) => String(entry.label || '').includes('nav glyph')), false,
+    'no DOM-marker effect is registered');
+  assert.equal(loaded.mod.__test.markNavButton, undefined, 'legacy marker helpers are gone from the bundle');
+  assert.equal(loaded.mod.__test.markNavRowIn, undefined);
+  assert.equal(loaded.mod.__test.enclosingButton, undefined);
+  assert.equal(loaded.mod.__test.NAV_ATTR, undefined);
+  assert.ok(!source.includes('MutationObserver'), 'the bundle source never mentions MutationObserver');
+  assert.ok(!source.includes('data-dsh-token-stats-nav'), 'no marker attribute is written on shell buttons');
 });
 
 test('chart series use the categorical static ramp, never a theme-neutral alias', () => {

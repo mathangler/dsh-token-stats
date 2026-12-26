@@ -140,17 +140,22 @@ host.
 
 ## Where the numbers come from
 
-Token usage is recorded by the harness on exactly one durable event type —
-`assistant/message`, in `data.usage` — and the provider/model that produced that
-message sits on the same event at `data.message.source`. That makes one assistant
-message the only atomic unit carrying both a usage sample and its route, which is
-why the fold is message-level.
+Token usage is recorded on durable assistant settlements:
+`assistant/message` carries the final sample in `data.usage` (or as the last raw
+`usage` chunk in its stream) and the provider/model on `data.message.source`.
+`assistant/attempt` has no route, but when its stream carries a usage chunk that
+is real billed usage too — a final step may end with only an attempt and no
+message. Such an attempt is attributed to the model of the attempt it replaces,
+or to the most recently routed model; with no route evidence it lands under the
+unknown-model bucket.
 
-* **Attempt slots.** A billed attempt can emit more than one `assistant/message`
-  sample. Samples are keyed by `(turn, step, epoch)`, where `epoch` advances on
-  `llm/retry-started` and `assistant/attempt`; a later sample in the same slot
-  replaces the earlier one, so a retry is billed again while a streaming sample is
-  not double counted.
+* **Attempt slots follow the platform projection.** There is one replaceable
+  slot per `(turn, step)`. A later usage sample in the same slot replaces the
+  earlier buckets; `llm/retry-started`, or a billed `assistant/attempt` whose
+  stream reached its `finish` chunk, closes the slot so the next attempt adds.
+  An attempt without usage changes nothing. This mirrors the platform's
+  `tokenUsage` fold and counts attempt-only steps instead of silently dropping
+  them.
 * **Forked sessions.** A seeded session's log contains its parent's events as a
   leading prefix. `inheritedEventCount` events are skipped, so a fork is never
   counted twice.
@@ -182,7 +187,7 @@ truth. It is turn-level, so it cannot attribute usage to a model, and it returns
 developed against it accounted for 294.7M tokens where this fold accounts for
 340.2M — it silently loses about 13% of real usage. It is instead used as a
 cross-check in the test suite, where the fold must reproduce all four buckets
-exactly on every turn the deriver can derive.
+exactly on every turn the deriver can derive, including attempt-only usage.
 
 ## Colour scale
 
@@ -296,6 +301,14 @@ below follows from that.
   the per-day and per-model contributions of sessions whose logs are *already gone*
   cannot be re-derived from anything, so a version bump that discarded the file would
   make the lifetime total shrink.
+* **The rollup knows which fold and which store produced it.** Alpha.2 exposes a
+  stable `persistenceId` and revisions comparable across restarts of that store;
+  the fold uses that revision as its canonical durable change marker. Older
+  backends keep `eventCount` / `sizeBytes`, and a revision without an identity is
+  tagged to the current backend instance so a saved marker is never trusted after
+  a restart. The split also records the accounting fold version, so entries from
+  before attempt-aware counting are derived once more. Switching to a different
+  persistence store discards the old store's splits instead of mixing them in.
 * **A failed scan reports itself instead of leaving `stale` true forever.** A rejected
   background scan used to be swallowed while `stale` was recomputed from the request,
   so it stayed true and the panel polled for two minutes over a scan that had already
@@ -320,6 +333,12 @@ below follows from that.
   invisible. Every few minutes (and always on the first scan after boot) the scan asks the
   persistence service for its whole artifact list, and for each session the listing does
   not mention it reads the platform's row and parks that amount. No log is opened.
+  On DSH 0.4.0-alpha.2+ the new coalesced `session-persistence/flush` notification
+  also names durable changes (deletion, restored archive, migration, external
+  writes). Changes for sessions still live are left to the projection feed; a
+  hidden id is checked with point `stat` after the same 700ms coalescing window,
+  without forcing another full-store listing. Hosts that do not emit the event
+  keep the periodic backfill path unchanged.
 * **The platform's totals are read through its supported read face.** 0.3.0 replaced
 * **An efficiency card answers "was that work worth it?"** Each day carries its turn and
 * **A scan costs what changed, not what exists.** A live session is folded incrementally:
@@ -377,6 +396,11 @@ below follows from that.
   Frames travel over `<channel>/events` (SSE, 20s heartbeat) and the payload carries
   `push: true` only after the subscription really succeeded, so the browser never opens
   one against a dead endpoint.
+* **Host timers prefer the alpha.2 `std:timer` service.** When `ctx.std.timer` is
+  available, the warm-up timeout and the change debounce are disposable timers
+  and are cancelled on plugin unload (including a debounce that has not fired
+  yet). Older harnesses without that service keep native timers with `unref` and
+  the same explicit cleanup.
 * **Known limit: a forked session can miss its platform row.** The projection cache binds a
   record to the session's lifecycle *including the inherited fork prefix length*, which is
   session state and not part of the header a listing carries. For a `isSeeded` session the
@@ -525,11 +549,15 @@ The Settings → Usage section keeps its own fixed `order: 40` and is unaffected
 node --test test/
 ```
 
-Layers: `load` (bundle contract, stylesheet and surface audit, nav marking, pure
+Layers: `load` (bundle contract, stylesheet and surface audit, official icon slots, pure
 helpers, plus a smoke test that actually renders every chart and the panel
 itself), `route` (trust fence, wire faults, envelopes) and `host-core` (the fold,
 the payload builder, incremental scans, plus a cross-check against the platform
-deriver on whatever real session logs the machine has).
+deriver on whatever real session logs the machine has). The real-log test finds
+the installed `dsh-token-meter` through `DSH_INSTALL_DIR` /
+`DSH_TOKEN_METER_DERIVER` or the executable-relative DSH installation and scans
+all `.jsonl.zstd` format generations; it skips only when no installed deriver or
+local logs exist.
 
 ## License
 

@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   createHandlers,
@@ -44,6 +44,20 @@ const assistant = (time, turn, step, provider, model, buckets) => ({
     step,
     usage: buckets,
     message: { source: { kind: 'model', provider, model } },
+  },
+});
+
+/** A durable assistant settlement whose usage lives only in its raw stream. */
+const attempt = (time, turn, step, buckets, finished) => ({
+  type: 'assistant/attempt',
+  time,
+  data: {
+    turn,
+    step,
+    stream: [
+      { type: 'chunk', chunk: { type: 'usage', usage: buckets } },
+      ...(finished === true ? [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } }] : []),
+    ],
   },
 });
 
@@ -246,21 +260,83 @@ test('a retry is billed as its own attempt', () => {
     { type: 'turn/start', time: 1, data: { turn: 1 } },
     { type: 'step/start', time: 1, data: { step: 1 } },
     assistant(1, 1, 1, 'prov', 'mod', usage(5, 1, 0, 0)),
-    { type: 'llm/retry-started', time: 2, data: {} },
+    { type: 'llm/retry-started', time: 2, data: { turn: 1, step: 1 } },
     assistant(2, 1, 1, 'prov', 'mod', usage(7, 2, 0, 0)),
   ], { dayKey: () => DAY });
   assert.deepEqual(folded.days[DAY]['prov/mod'], [12, 3, 0, 0], 'llm/retry-started ends the replacement scope');
 });
 
-test('an assistant attempt marker is billed as its own attempt', () => {
+test('an assistant attempt without usage does not split its step', () => {
   const folded = foldSession([
     { type: 'turn/start', time: 1, data: { turn: 1 } },
     { type: 'step/start', time: 1, data: { step: 1 } },
     assistant(1, 1, 1, 'prov', 'mod', usage(5, 1, 0, 0)),
-    { type: 'assistant/attempt', time: 2, data: {} },
+    { type: 'assistant/attempt', time: 2, data: { turn: 1, step: 1, stream: [] } },
     assistant(2, 1, 1, 'prov', 'mod', usage(7, 2, 0, 0)),
   ], { dayKey: () => DAY });
-  assert.deepEqual(folded.days[DAY]['prov/mod'], [12, 3, 0, 0]);
+  assert.deepEqual(folded.days[DAY]['prov/mod'], [7, 2, 0, 0], 'an empty attempt is not billed or a separator');
+});
+
+test('a billed assistant attempt without a message is counted under the latest route', () => {
+  const folded = foldSession([
+    { type: 'turn/start', time: 1, data: { turn: 1 } },
+    { type: 'step/start', time: 1, data: { step: 1 } },
+    assistant(1, 1, 1, 'prov', 'mod', usage(5, 1, 0, 0)),
+    { type: 'step/end', time: 2, data: { turn: 1, step: 1 } },
+    { type: 'step/start', time: 3, data: { step: 2 } },
+    attempt(4, 1, 2, usage(7, 2, 3, 1), true),
+    { type: 'step/end', time: 5, data: { turn: 1, step: 2 } },
+    { type: 'turn/end', time: 5, data: { turn: 1 } },
+  ], { dayKey: () => DAY });
+  assert.deepEqual(folded.days[DAY]['prov/mod'], [12, 3, 3, 1], 'the attempt-only step is real billed usage');
+  assert.equal(folded.samples, 2);
+  assert.equal(folded.unpriced, 0);
+});
+
+test('a billed assistant attempt with no known route goes to the unknown-model bucket', () => {
+  const folded = foldSession([
+    { type: 'turn/start', time: 1, data: { turn: 1 } },
+    { type: 'step/start', time: 1, data: { step: 1 } },
+    attempt(2, 1, 1, usage(8, 3, 4, 0), true),
+  ], { dayKey: () => DAY });
+  assert.deepEqual(folded.days[DAY][UNKNOWN_MODEL_KEY], [8, 3, 4, 0]);
+});
+
+test('an unfinished attempt sample is replaced by the final message of the same attempt', () => {
+  const folded = foldSession([
+    { type: 'turn/start', time: 1, data: { turn: 1 } },
+    { type: 'step/start', time: 1, data: { step: 1 } },
+    attempt(2, 1, 1, usage(5, 1, 0, 0), false),
+    assistant(3, 1, 1, 'prov', 'mod', usage(7, 2, 0, 0)),
+  ], { dayKey: () => DAY });
+  assert.deepEqual(folded.days[DAY]['prov/mod'], [7, 2, 0, 0], 'only the final sample of the attempt remains');
+  assert.equal(folded.samples, 1);
+});
+
+test('a finished billed attempt closes the slot so the next attempt adds', () => {
+  const folded = foldSession([
+    { type: 'turn/start', time: 1, data: { turn: 1 } },
+    { type: 'step/start', time: 1, data: { step: 1 } },
+    { type: 'request/header', time: 2, data: { header: { config: { provider: 'prov', model: 'mod' } } } },
+    attempt(3, 1, 1, usage(5, 1, 0, 0), true),
+    attempt(4, 1, 1, usage(7, 2, 0, 0), true),
+  ], { dayKey: () => DAY });
+  assert.deepEqual(folded.days[DAY]['prov/mod'], [12, 3, 0, 0], 'a finished attempt is billed and closed');
+});
+
+test('message usage falls back to the last raw stream usage chunk', () => {
+  const message = assistant(1, 1, 1, 'prov', 'mod', usage(1, 1, 0, 0));
+  delete message.data.usage;
+  message.data.stream = [
+    { type: 'chunk', chunk: { type: 'usage', usage: usage(9, 4, 2, 0) } },
+    { type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } },
+  ];
+  const folded = foldSession([
+    { type: 'turn/start', time: 1, data: { turn: 1 } },
+    { type: 'step/start', time: 1, data: { step: 1 } },
+    message,
+  ], { dayKey: () => DAY });
+  assert.deepEqual(folded.days[DAY]['prov/mod'], [9, 4, 2, 0]);
 });
 
 test('the same step number in a different turn does not collide', () => {
@@ -1644,6 +1720,45 @@ test('usage recorded for an archived session is recovered from the store', async
   assert.deepEqual(totalOfWireDays(second.days), [710, 72, 35030, 0], 'a later scan does not double count it');
 });
 
+test('a flush-named hidden session is reconciled by point stat without another full listing', async () => {
+  const visible = { header: { id: 'visible', isSeeded: false, version: 4, createdAt: 1789000000000 }, inheritedEventCount: 0, events: sessionEvents('m', usage(10, 2, 30, 0), 1789000000000) };
+  const archived = { header: { id: 'archived', isSeeded: false, version: 4, createdAt: 1788000000000 } };
+  const totals = {
+    visible: { uncachedInputTokens: 10, outputTokens: 2, cacheReadTokens: 30, cacheWriteTokens: 0 },
+    archived: { uncachedInputTokens: 700, outputTokens: 70, cacheReadTokens: 35000, cacheWriteTokens: 0 },
+  };
+  const projections = {
+    getProjectionsFromCache: (header) => ({ asOfSeq: 40, values: { tokenUsage: totals[header.id] }, meta: {} }),
+  };
+  let lists = 0;
+  const stats = [];
+  const persistence = {
+    persistenceId: '["jsonl","C:/store"]',
+    list: async () => { lists += 1; return [{ header: visible.header }]; },
+    stat: async (id) => {
+      stats.push(id);
+      if (id === archived.header.id) return { header: archived.header };
+      if (id === visible.header.id) return { header: visible.header };
+      return undefined;
+    },
+  };
+  const handlers = createHandlers(
+    { get: (name) => (name === 'sessionPersistence' ? persistence : undefined) },
+    { sessionQuery: stubQuery([visible]), sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000 },
+  );
+  const first = await settled(handlers);
+  assert.equal(first.scope.archived, 0);
+  assert.equal(lists, 1);
+  const statsBefore = stats.length;
+  assert.equal(handlers.noteDurableChange(['archived']), true, 'the flush notification schedules a scan');
+  const second = await settled(handlers, { force: true });
+  assert.equal(lists, 1, 'the periodic full listing is not repeated');
+  assert.ok(stats.slice(statsBefore).includes('archived'), 'only the named hidden session is point-checked');
+  assert.equal(second.scope.archived, 1, 'its archived usage is recovered from the platform cache');
+  assert.deepEqual(totalOfWireDays(second.days), [710, 72, 35030, 0]);
+  handlers.stop();
+});
+
 /** A sessionQuery stub over an in-memory session table. */
 function stubQuery(sessions) {
   const reads = [];
@@ -2132,6 +2247,149 @@ test('a persistent rollup is written and reused across handler instances', async
   }
 });
 
+test('a rollup from the previous fold is re-derived once for assistant attempts', async () => {
+  const { mkdtemp, readFile, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  try {
+    const session = { header: { id: 's1', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) };
+    const query = stubQuery([session]);
+    // Shaped like a 0.10.x rollup: same v5 container and matching marker, but its
+    // split came from the old fold and therefore cannot be trusted as complete.
+    await writeFile(cachePath, JSON.stringify({
+      version: 5,
+      savedAt: Date.now(),
+      sessions: {
+        s1: {
+          marker: '4:3',
+          days: { [DAY]: { 'prov/m': [1, 1, 0, 0] } },
+          stats: { [DAY]: { turns: 1, steps: 1, toolMs: 0, llmMs: 1, open: 0 } },
+          placed: true,
+        },
+      },
+      deleted: { days: {}, stats: {}, tombs: {} },
+      aggregate: null,
+    }), 'utf8');
+    const handlers = createHandlers({ get: () => undefined }, { sessionQuery: query, cachePath, aggregateTtlMs: 0 });
+    const payload = await settled(handlers);
+    assert.deepEqual(query.reads, ['s1'], 'the old-fold split is read again despite a matching marker');
+    assert.deepEqual(payload.models[0].buckets, [4, 2, 0, 0], 'the re-derived split replaces the stale one');
+    let written = {};
+    for (let i = 0; i < 100; i += 1) {
+      written = JSON.parse(await readFile(cachePath, 'utf8'));
+      if (written.fold === 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(written.fold, 2, 'the rewrite records the accounting fold that produced it');
+    assert.equal(written.version, 5, 'the compatible v5 container stays unchanged');
+    handlers.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+test('a stable persistence identity makes revision the canonical durable marker', async () => {
+  const session = { header: { id: 's1', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) };
+  const query = stubQuery([session]);
+  let revision = 'rev-1';
+  const persistence = {
+    persistenceId: '["jsonl","C:/store"]',
+    stat: async () => ({ header: session.header, revision, eventCount: 4, sizeBytes: 100 }),
+  };
+  const handlers = createHandlers({ get: () => undefined }, { sessionQuery: query, sessionPersistence: persistence, cachePath: null, aggregateTtlMs: 60_000 });
+  await settled(handlers);
+  assert.deepEqual(query.reads, ['s1']);
+
+  // eventCount and sizeBytes stay identical; only the cross-restart-comparable
+  // revision moves. With a persistenceId the folder must notice that move.
+  revision = 'rev-2';
+  session.events = sessionEvents('m', usage(10, 6, 0, 0), 1789000000000);
+  const second = await settled(handlers, { force: true });
+  assert.deepEqual(query.reads, ['s1', 's1'], 'the stable revision drives change detection');
+  assert.deepEqual(second.models[0].buckets, [10, 6, 0, 0]);
+  assert.equal(second.scope.reused, 0);
+  handlers.stop();
+});
+
+test('a revision without persistenceId is scoped to this backend instance', async () => {
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  try {
+    const session = { header: { id: 's1', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) };
+    const persistence = { stat: async () => ({ header: session.header, revision: 'instance-local-rev' }) };
+    const firstQuery = stubQuery([session]);
+    const handlers = createHandlers({ get: () => undefined }, { sessionQuery: firstQuery, sessionPersistence: persistence, cachePath, aggregateTtlMs: 0 });
+    await settled(handlers);
+    await flushed(cachePath, 's1');
+    const written = JSON.parse(await readFile(cachePath, 'utf8'));
+    assert.ok(written.sessions.s1.marker.startsWith('rev@'), 'no plain revision marker survives without a stable identity');
+    assert.ok(!written.sessions.s1.marker.startsWith('rev:'), 'a legacy bare rev marker is not emitted');
+    handlers.stop();
+
+    // A new backend object has its own revision namespace even in this process and
+    // even if it happens to emit the same opaque revision string.
+    const replacement = { stat: async () => ({ header: session.header, revision: 'instance-local-rev' }) };
+    const secondQuery = stubQuery([session]);
+    const second = createHandlers({ get: () => undefined }, { sessionQuery: secondQuery, sessionPersistence: replacement, cachePath, aggregateTtlMs: 0 });
+    await settled(second, { force: true });
+    assert.deepEqual(secondQuery.reads, ['s1'], 'a replaced no-identity backend does not reuse the old revision marker');
+    second.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+test('switching to a different persistence store re-derives instead of reusing its splits', async () => {
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  try {
+    const header = { id: 's1', isSeeded: false };
+    const sessionA = { header, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) };
+    const storeA = {
+      persistenceId: '["jsonl","C:/store-a"]',
+      stat: async () => ({ header, revision: 'same-rev', eventCount: 4 }),
+    };
+    const first = createHandlers({ get: () => undefined }, {
+      sessionQuery: stubQuery([sessionA]), sessionPersistence: storeA, cachePath, aggregateTtlMs: 0,
+    });
+    await settled(first);
+    await flushed(cachePath, 's1');
+    assert.equal(JSON.parse(await readFile(cachePath, 'utf8')).store, '["jsonl","C:/store-a"]');
+    first.stop();
+
+    // A different logical store may reuse ids and even the same revision token;
+    // its logs are unrelated, so the previous store's split must not be carried in.
+    const sessionB = { header, inheritedEventCount: 0, events: sessionEvents('m', usage(100, 50, 0, 0), 1789000000000) };
+    const queryB = stubQuery([sessionB]);
+    const storeB = {
+      persistenceId: '["jsonl","C:/store-b"]',
+      stat: async () => ({ header, revision: 'same-rev', eventCount: 4 }),
+    };
+    const second = createHandlers({ get: () => undefined }, {
+      sessionQuery: queryB, sessionPersistence: storeB, cachePath, aggregateTtlMs: 0,
+    });
+    const payload = await settled(second);
+    assert.deepEqual(queryB.reads, ['s1'], 'the new store is read from its own log');
+    assert.deepEqual(payload.models[0].buckets, [100, 50, 0, 0], 'the old store split is not reused');
+    assert.equal(payload.scope.sessions, 1, 'and no old-store session rows leak into the new store');
+    let written = {};
+    for (let i = 0; i < 100; i += 1) {
+      written = JSON.parse(await readFile(cachePath, 'utf8'));
+      if (written.store === '["jsonl","C:/store-b"]') break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(written.store, '["jsonl","C:/store-b"]', 'the rollup is rebound to the new store');
+    second.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
 test('a corrupt rollup is ignored rather than trusted', async () => {
   const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
@@ -2230,6 +2488,40 @@ test('a composition without sessionQuery fails with a business error', async () 
 });
 
 /**
+ * Locate the platform deriver shipped inside the installed DSH.
+ *
+ * The old `~/.dsh/profiles/node_modules/...` layout only described some local
+ * compositions. Global/nvm installs keep `dsh-token-meter` under the DSH CLI's
+ * own `node_modules`, so probe the documented env anchors and the usual
+ * executable-relative layouts instead of hardcoding one machine's prefix.
+ *
+ * @param home - the user's home directory.
+ * @returns the deriver module path, or undefined when no DSH install was found.
+ */
+function findTurnUsageDeriver(home) {
+  const meter = join('node_modules', '@deepseek-ai', 'dsh-token-meter', 'lib', 'types', 'turn-usage.js');
+  const dshNestedMeter = join('@deepseek-ai', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-token-meter', 'lib', 'types', 'turn-usage.js');
+  const profileWeb = join(home, '.dsh', 'profiles', 'web');
+  const execDir = dirname(process.execPath);
+  const candidates = [
+    process.env.DSH_TOKEN_METER_DERIVER,
+    process.env.DSH_INSTALL_DIR === undefined ? undefined : join(process.env.DSH_INSTALL_DIR, meter),
+    join(home, '.dsh', 'profiles', 'node_modules', '@deepseek-ai', 'dsh-token-meter', 'lib', 'types', 'turn-usage.js'),
+    join(home, '.dsh', 'profiles', 'node_modules', dshNestedMeter),
+    join(profileWeb, 'node_modules', dshNestedMeter),
+    join(profileWeb, meter),
+    join(execDir, 'node_modules', dshNestedMeter),
+    join(execDir, meter),
+    join(execDir, '..', 'lib', 'node_modules', dshNestedMeter),
+    join(execDir, '..', 'lib', meter),
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/**
  * The load-bearing correctness test: on every real Turn that the platform's own
  * `deriveTurnTokenUsage()` can derive, the fold must reproduce all four buckets
  * exactly. The deriver is authoritative but incomplete (it returns undefined for
@@ -2239,9 +2531,9 @@ test('a composition without sessionQuery fails with a business error', async () 
 test('the fold reproduces the platform deriver on every derivable real turn', async (t) => {
   const home = process.env.USERPROFILE || homedir();
   const sessionsDir = join(home, '.dsh', 'sessions');
-  const deriver = join(home, '.dsh', 'profiles', 'node_modules', '@deepseek-ai', 'dsh-token-meter', 'lib', 'types', 'turn-usage.js');
+  const deriver = findTurnUsageDeriver(home);
   if (!existsSync(sessionsDir)) return t.skip('no session logs on this machine');
-  if (!existsSync(deriver)) return t.skip('dsh-token-meter is not installed in this profile');
+  if (deriver === undefined) return t.skip('no installed dsh-token-meter deriver was found (set DSH_TOKEN_METER_DERIVER or DSH_INSTALL_DIR)');
 
   let deriveTurnTokenUsage;
   try {
@@ -2256,11 +2548,11 @@ test('the fold reproduces the platform deriver on every derivable real turn', as
       const path = join(dir, name);
       const info = statSync(path);
       if (info.isDirectory()) walk(path);
-      else if (name.endsWith('.v3.jsonl.zstd')) logs.push(path);
+      else if (name.endsWith('.jsonl.zstd')) logs.push(path);
     }
   };
   walk(sessionsDir);
-  if (logs.length === 0) return t.skip('no v3 session logs on this machine');
+  if (logs.length === 0) return t.skip('no session logs on this machine');
 
   let turns = 0;
   let derivable = 0;

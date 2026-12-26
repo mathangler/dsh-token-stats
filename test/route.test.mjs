@@ -44,6 +44,11 @@ function mount(config, options = {}) {
   // The projection change feed, when a test provides one: the plugin subscribes to it to
   // push updates instead of making the panel poll.
   const projections = options.projections;
+  // Optional alpha.2 services used by the durable-change path.
+  const sessions = options.sessions;
+  const persistence = options.persistence;
+  const std = options.stdTimer === undefined ? undefined : { timer: options.stdTimer };
+  const listeners = new Map();
   const pendingInjects = [];
   let projectionsActive = options.deferProjections !== true;
   const ctx = {
@@ -51,7 +56,20 @@ function mount(config, options = {}) {
     get: (name) => {
       if (name === 'connection') return connection;
       if (name === 'sessionProjections') return projectionsActive ? projections : undefined;
+      if (name === 'sessions') return sessions;
+      if (name === 'sessionPersistence') return persistence;
       return undefined;
+    },
+    std,
+    on: (name, listener) => {
+      const list = listeners.get(name) ?? [];
+      list.push(listener);
+      listeners.set(name, list);
+      return () => {
+        const current = listeners.get(name) ?? [];
+        const index = current.indexOf(listener);
+        if (index >= 0) current.splice(index, 1);
+      };
     },
     inject: (names, run) => {
       warmups.push(names);
@@ -68,6 +86,10 @@ function mount(config, options = {}) {
     route: routes[0],
     warmups,
     disposers,
+    emit: (name, ...args) => {
+      for (const listener of [...(listeners.get(name) ?? [])]) listener(...args);
+    },
+    eventCount: (name) => (listeners.get(name) ?? []).length,
     activateProjections: () => {
       projectionsActive = true;
       while (pendingInjects.length > 0) pendingInjects.shift()(ctx);
@@ -477,4 +499,146 @@ test('a change with no stream attached is remembered and scanned on the next sum
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.ok(listings > before, 'the summary request starts the overdue scan');
   mounted.dispose();
+});
+
+test('a persistence flush for a still-live session is left to the projection feed', async () => {
+  let stats = 0;
+  let lists = 0;
+  const persistence = {
+    persistenceId: '["jsonl","C:/store"]',
+    list: async () => { lists += 1; return []; },
+    stat: async () => { stats += 1; return undefined; },
+  };
+  const sessionQuery = {
+    listSessions: async () => [],
+    listEvents: async () => [],
+    readSession: async () => { throw new Error('no sessions'); },
+  };
+  const mounted = mount(
+    { sessionQuery, cachePath: null, aggregateTtlMs: 60_000 },
+    {
+      projections: { onChanged: () => () => {} },
+      sessions: { get: (id) => (id === 'live' ? { id } : undefined) },
+      persistence,
+    },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const statsBefore = stats;
+  const listsBefore = lists;
+  mounted.emit('session-persistence/flush', ['live']);
+  await new Promise((resolve) => setTimeout(resolve, 950));
+  assert.equal(stats, statsBefore, 'a live flush must not trigger a point store check');
+  assert.equal(lists, listsBefore, 'nor a store backfill');
+  mounted.dispose();
+});
+
+test('a hidden durable change from flush is point-checked and pushed without a full listing', async () => {
+  const checked = [];
+  let lists = 0;
+  const persistence = {
+    persistenceId: '["jsonl","C:/store"]',
+    list: async () => { lists += 1; return []; },
+    stat: async (id) => { checked.push(id); return undefined; },
+  };
+  const sessionQuery = {
+    listSessions: async () => [],
+    listEvents: async () => [],
+    readSession: async () => { throw new Error('no sessions'); },
+  };
+  const mounted = mount(
+    { sessionQuery, cachePath: null, aggregateTtlMs: 60_000 },
+    {
+      projections: { onChanged: () => () => {} },
+      sessions: { get: () => undefined },
+      persistence,
+    },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(lists, 1, 'the first scan did its one full listing');
+  const frames = [];
+  const res = {
+    statusCode: 0,
+    headers: {},
+    writeHead(status, headers) { this.statusCode = status; this.headers = headers; },
+    write(frame) { frames.push(String(frame)); },
+    end() {},
+  };
+  await mounted.route.handler({ method: 'GET', url: CHANNEL + '/events', headers: {}, on: () => {} }, res);
+  mounted.emit('session-persistence/flush', ['gone']);
+  await new Promise((resolve) => setTimeout(resolve, 1250));
+  assert.deepEqual(checked, ['gone'], 'the named durable change is checked by point stat');
+  assert.equal(lists, 1, 'no second full-store listing is needed');
+  assert.ok(frames.some((frame) => frame.startsWith('event: changed')), 'the reconciled result reaches the panel');
+  mounted.dispose();
+});
+
+test('a hidden durable flush with no panel is remembered and checked on the next summary', async () => {
+  const checked = [];
+  let lists = 0;
+  const persistence = {
+    persistenceId: '["jsonl","C:/store"]',
+    list: async () => { lists += 1; return []; },
+    stat: async (id) => { checked.push(id); return undefined; },
+  };
+  const sessionQuery = {
+    listSessions: async () => [],
+    listEvents: async () => [],
+    readSession: async () => { throw new Error('no sessions'); },
+  };
+  const mounted = mount(
+    { sessionQuery, cachePath: null, aggregateTtlMs: 60_000 },
+    {
+      projections: { onChanged: () => () => {} },
+      sessions: { get: () => undefined },
+      persistence,
+    },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  mounted.emit('session-persistence/flush', ['hidden']);
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  assert.deepEqual(checked, [], 'no panel is attached, so the debounce itself scans nothing');
+  const res = fakeResponse();
+  await mounted.route.handler(fakeRequest({ body: '{}' }), res);
+  const value = JSON.parse(res.body).value;
+  assert.equal(value.stale, true, 'the durable change still makes the cached answer stale');
+  assert.equal(value.pending, true, 'and schedules the follow-up scan');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.deepEqual(checked, ['hidden'], 'the next summary point-checks only the changed id');
+  assert.equal(lists, 1, 'still no full-store listing');
+  mounted.dispose();
+});
+
+test('the alpha.2 timer helper owns the debounce and is cancelled on unload', async () => {
+  const scheduled = [];
+  const stdTimer = {
+    timeout(callback, delay) {
+      const entry = { callback, delay, cancelled: false };
+      scheduled.push(entry);
+      return () => { entry.cancelled = true; };
+    },
+  };
+  let listener = null;
+  const sessionQuery = {
+    listSessions: async () => [],
+    listEvents: async () => [],
+    readSession: async () => { throw new Error('no sessions'); },
+  };
+  const mounted = mount(
+    { sessionQuery, cachePath: null, aggregateTtlMs: 60_000 },
+    {
+      projections: { onChanged: (fn) => { listener = fn; return () => { listener = null; }; } },
+      sessions: { get: () => undefined },
+      persistence: { list: async () => [], stat: async () => undefined },
+      stdTimer,
+    },
+  );
+  assert.equal(scheduled.length, 1, 'the warm-up uses std:timer');
+  assert.equal(scheduled[0].delay, 0);
+  mounted.emit('session-persistence/flush', ['hidden']);
+  const debounce = scheduled.find((entry) => entry.delay === 700);
+  assert.ok(debounce !== undefined, 'the change debounce also uses std:timer');
+  mounted.dispose();
+  assert.equal(scheduled[0].cancelled, true, 'unload cancels the warm-up timer');
+  assert.equal(debounce.cancelled, true, 'unload cancels the pending change debounce');
+  assert.equal(mounted.eventCount('session-persistence/flush'), 0, 'unload releases the flush subscription');
 });

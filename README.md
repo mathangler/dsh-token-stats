@@ -332,7 +332,11 @@ below follows from that.
   its entry would freeze at the last fold and everything recorded afterwards would be
   invisible. Every few minutes (and always on the first scan after boot) the scan asks the
   persistence service for its whole artifact list, and for each session the listing does
-  not mention it reads the platform's row and parks that amount. No log is opened.
+  not mention it reads the platform's row and parks that amount, so the total is exact
+  without a log read. A split not yet derived under the current fold — including legacy
+  archived entries after an upgrade — is queued for one bounded log read under the same
+  decode/time budget. Catch-up resumes the queue until each archive is placed or its log
+  fails terminally; an unreadable archive keeps its platform total and records why.
   On DSH 0.4.0-alpha.2+ the new coalesced `session-persistence/flush` notification
   also names durable changes (deletion, restored archive, migration, external
   writes). Changes for sessions still live are left to the projection feed; a
@@ -393,6 +397,9 @@ below follows from that.
   broadcast after each successful publish; partial numbers may rise progressively while
   the UI shows "Updating… / Still catching up…". With no stream attached the change only
   advances the dirty revision; the next open or summary ignores a fresh TTL and scans.
+  The fast chain is capped at 40 rounds to keep the host responsive; unfinished work
+  stays reported as `pending`/`stale` and continues on a slower 30-second retry instead
+  of being silently abandoned or reported as fresh.
   Frames travel over `<channel>/events` (SSE, 20s heartbeat) and the payload carries
   `push: true` only after the subscription really succeeded, so the browser never opens
   one against a dead endpoint.

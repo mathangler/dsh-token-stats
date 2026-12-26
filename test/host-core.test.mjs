@@ -1759,6 +1759,189 @@ test('a flush-named hidden session is reconciled by point stat without another f
   handlers.stop();
 });
 
+test('an archived legacy entry is re-derived under the current fold without losing its total', async () => {
+  const { mkdtemp, readFile, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  try {
+    const header = { id: 'archived', isSeeded: false, version: 4, createdAt: 1788000000000 };
+    const events = sessionEvents('m', usage(7, 2, 3, 1), 1788000000000);
+    const totals = {
+      archived: { uncachedInputTokens: 7, outputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 1 },
+    };
+    const projections = {
+      getProjectionsFromCache: (given) => ({ asOfSeq: 40, values: { tokenUsage: totals[given.id] }, meta: {} }),
+    };
+    await writeFile(cachePath, JSON.stringify({
+      version: 5,
+      savedAt: Date.now(),
+      sessions: {
+        archived: {
+          marker: 'old:1',
+          days: { [DAY]: { 'prov/m': [1, 1, 0, 0] } },
+          stats: { [DAY]: { turns: 1, steps: 1, toolMs: 0, llmMs: 0, open: 0 } },
+          placed: true,
+        },
+      },
+      deleted: { days: {}, stats: {}, tombs: {} },
+      aggregate: null,
+    }), 'utf8');
+    let opens = 0;
+    let reads = 0;
+    const persistence = {
+      persistenceId: '["jsonl","C:/store"]',
+      list: async () => [{ header }],
+      open: async (id) => {
+        if (id !== 'archived') throw new Error('not found');
+        opens += 1;
+        return {
+          inheritedEventCount: 0,
+          read: async () => { reads += 1; return { events }; },
+          close: async () => {},
+        };
+      },
+    };
+    const query = {
+      listSessions: async () => [],
+      listEvents: async () => [],
+      readSession: async () => { throw new Error('handle path was unavailable'); },
+    };
+    const handlers = createHandlers(
+      { get: (name) => (name === 'sessionPersistence' ? persistence : undefined) },
+      { sessionQuery: query, sessionProjections: projections, cachePath, aggregateTtlMs: 0 },
+    );
+    const first = await settled(handlers);
+    assert.equal(opens, 1, 'the archived log is opened once');
+    assert.equal(reads, 1);
+    assert.equal(first.scope.archived, 1);
+    assert.equal(first.scope.archivedRead, 1, 'the archived split is derived from its own log');
+    assert.equal(first.scope.archivedPending, 0);
+    assert.equal(first.scope.pending, 0);
+    assert.deepEqual(totalOfWireDays(first.days), [7, 2, 3, 1]);
+    const model = first.models.find((entry) => entry.key === 'prov/m');
+    assert.deepEqual(model.buckets, [7, 2, 3, 1], 'the exact per-model buckets replace the old approximation');
+    let written = {};
+    for (let i = 0; i < 100; i += 1) {
+      written = JSON.parse(await readFile(cachePath, 'utf8'));
+      if (written.sessions.archived.fold === 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(written.sessions.archived.fold, 2, 'the re-derived archived entry carries its own fold proof');
+    assert.equal(written.sessions.archived.marker, 'old:1');
+    handlers.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+test('archived re-derivation reports pending through the fast cap and resumes after the rest window', async () => {
+  const ids = ['a1', 'a2', 'a3'];
+  const headers = new Map(ids.map((id, index) => [id, { id, isSeeded: false, version: 4, createdAt: 1788000000000 + index }]));
+  const totals = new Map(ids.map((id, index) => [id, {
+    uncachedInputTokens: 10 + index, outputTokens: 2 + index, cacheReadTokens: 3, cacheWriteTokens: 0,
+  }]));
+  const projections = {
+    getProjectionsFromCache: (header) => ({ asOfSeq: 40 + ids.indexOf(header.id), values: { tokenUsage: totals.get(header.id) }, meta: {} }),
+  };
+  const reads = [];
+  const query = {
+    listSessions: async () => [],
+    listEvents: async () => [],
+    readSession: async (id) => {
+      reads.push(id);
+      const index = ids.indexOf(id);
+      return {
+        session: headers.get(id),
+        inheritedEventCount: 0,
+        events: sessionEvents('m', usage(10 + index, 2 + index, 3, 0), 1788000000000 + index),
+      };
+    },
+  };
+  const persistence = {
+    persistenceId: '["jsonl","C:/store"]',
+    list: async () => ids.map((id) => ({ header: headers.get(id) })),
+  };
+  const published = [];
+  const handlers = createHandlers(
+    { get: (name) => (name === 'sessionPersistence' ? persistence : undefined) },
+    {
+      sessionQuery: query, sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000,
+      maxDecodesPerScan: 1, catchUpDelayMs: 100, catchUpMaxRounds: 1, catchUpRestDelayMs: 450,
+      onPublished: (value) => { published.push(value); },
+    },
+  );
+  const waitPublished = async (count) => {
+    for (let i = 0; i < 400 && published.length < count; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.ok(published.length >= count, 'expected round ' + count + ' to publish');
+  };
+  await handlers.summary({});
+  await waitPublished(1);
+  assert.equal(published[0].scope.archivedRead, 1);
+  assert.equal(published[0].scope.archivedPending, 2);
+  assert.equal(published[0].scope.pending, 2, 'the archived backlog is visible as pending');
+  const duringFast = await handlers.summary({});
+  assert.equal(duringFast.stale, true, 'the aggregate is stale while work is queued');
+  assert.equal(duringFast.pending, true);
+  await waitPublished(2);
+  assert.equal(published[1].scope.archivedRead, 1, 'the second round derives one more archived log');
+  assert.equal(published[1].scope.archivedPending, 1);
+  const duringRest = await handlers.summary({});
+  assert.equal(duringRest.stale, true, 'the aggregate stays stale across the rest window');
+  assert.equal(duringRest.pending, true, 'and pending remains true while the slow timer is armed');
+  assert.equal(duringRest.scanning, false, 'resting does not claim a scan is running');
+  await waitPublished(3);
+  assert.equal(published[2].scope.archivedRead, 1, 'the slow continuation derives the final archived log');
+  assert.equal(published[2].scope.archivedPending, 0);
+  assert.equal(published[2].scope.pending, 0);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const final = await handlers.summary({});
+  assert.equal(final.stale, false);
+  assert.equal(final.pending, false, 'the slow continuation clears pending once the backlog is finished');
+  assert.equal(final.scanning, false);
+  assert.deepEqual(reads.map((id) => ids.indexOf(id)).sort(), [0, 1, 2], 'all three archived logs were read once');
+  handlers.stop();
+});
+
+test('an unreadable archived log is attempted once and does not keep catch-up alive', async () => {
+  const header = { id: 'broken-archive', isSeeded: false, version: 4, createdAt: 1788000000000 };
+  const total = { uncachedInputTokens: 700, outputTokens: 70, cacheReadTokens: 35000, cacheWriteTokens: 0 };
+  const projections = {
+    getProjectionsFromCache: () => ({ asOfSeq: 40, values: { tokenUsage: total }, meta: {} }),
+  };
+  let reads = 0;
+  const query = {
+    listSessions: async () => [],
+    listEvents: async () => [],
+    readSession: async () => { reads += 1; throw new Error('archive log is corrupt'); },
+  };
+  const persistence = {
+    persistenceId: '["jsonl","C:/store"]',
+    list: async () => [{ header }],
+  };
+  const handlers = createHandlers(
+    { get: (name) => (name === 'sessionPersistence' ? persistence : undefined) },
+    {
+      sessionQuery: query, sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000,
+      maxDecodesPerScan: 1, catchUpDelayMs: 5, catchUpMaxRounds: 0, catchUpRestDelayMs: 20,
+    },
+  );
+  const first = await settled(handlers);
+  assert.equal(reads, 1, 'the corrupt archived log is attempted once');
+  assert.equal(first.scope.archivedFailed, 1);
+  assert.equal(first.scope.archivedRead, 0);
+  assert.equal(first.scope.archivedPending, 0);
+  assert.equal(first.scope.pending, 0);
+  assert.equal(first.pending, false, 'a terminal archived failure does not leave a retry loop armed');
+  assert.deepEqual(totalOfWireDays(first.days), [700, 70, 35000, 0], 'its platform total is still counted');
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const second = await settled(handlers, { force: true });
+  assert.equal(reads, 1, 'later scans do not retry the same terminal failure forever');
+  assert.equal(second.scope.archivedFailed, 0, 'the failed entry stays remembered rather than re-queued');
+  assert.equal(second.pending, false);
+  handlers.stop();
+});
+
 /** A sessionQuery stub over an in-memory session table. */
 function stubQuery(sessions) {
   const reads = [];

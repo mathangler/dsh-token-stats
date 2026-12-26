@@ -2282,8 +2282,62 @@ test('a rollup from the previous fold is re-derived once for assistant attempts'
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     assert.equal(written.fold, 2, 'the rewrite records the accounting fold that produced it');
+    assert.equal(written.sessions.s1.fold, 2, 'and every re-derived entry carries its own proof');
     assert.equal(written.version, 5, 'the compatible v5 container stays unchanged');
     handlers.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+test('a partial fold catch-up does not promote untouched legacy entries on the next load', async () => {
+  const { mkdtemp, readFile, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  try {
+    const legacyEntry = (bucket) => ({
+      marker: '4:3',
+      days: { [DAY]: { 'prov/m': [bucket, bucket, 0, 0] } },
+      stats: { [DAY]: { turns: 1, steps: 1, toolMs: 0, llmMs: 1, open: 0 } },
+      placed: true,
+    });
+    await writeFile(cachePath, JSON.stringify({
+      version: 5,
+      savedAt: Date.now(),
+      sessions: { s1: legacyEntry(1), s2: legacyEntry(2) },
+      deleted: { days: {}, stats: {}, tombs: {} },
+      aggregate: null,
+    }), 'utf8');
+    const session = (id) => ({ header: { id, isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) });
+    const firstQuery = stubQuery([session('s1'), session('s2')]);
+    const first = createHandlers({ get: () => undefined }, {
+      sessionQuery: firstQuery, cachePath, aggregateTtlMs: 0, maxDecodesPerScan: 1,
+    });
+    await settled(first);
+    first.stop();
+    assert.equal(firstQuery.reads.length, 1, 'the first round re-derives only one legacy entry');
+    let partly = {};
+    for (let i = 0; i < 100; i += 1) {
+      partly = JSON.parse(await readFile(cachePath, 'utf8'));
+      if (partly.sessions.s1.fold === 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const promoted = Object.keys(partly.sessions).filter((id) => partly.sessions[id].fold === 2);
+    assert.equal(promoted.length, 1, 'only the actually re-derived entry is marked current');
+    const legacyId = promoted[0] === 's1' ? 's2' : 's1';
+
+    const secondQuery = stubQuery([session('s1'), session('s2')]);
+    const second = createHandlers({ get: () => undefined }, {
+      sessionQuery: secondQuery, cachePath, aggregateTtlMs: 0, maxDecodesPerScan: 2,
+      splitBudgetMs: 60_000,
+    });
+    await settled(second, { force: true });
+    second.stop();
+    assert.deepEqual(secondQuery.reads, [legacyId], 'the untouched legacy entry is re-derived on the next load');
+    const done = JSON.parse(await readFile(cachePath, 'utf8'));
+    assert.equal(done.sessions.s1.fold, 2);
+    assert.equal(done.sessions.s2.fold, 2, 'after another round both entries are current');
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
   }

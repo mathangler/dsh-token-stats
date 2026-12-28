@@ -247,6 +247,9 @@ plugin's control.
   per-session tombstone details and merge timestamps are additive, so existing v5
   readers can still read the fields they know. Entries produced by an older accounting
   fold are re-derived once rather than trusted as current.
+  Keeping full per-session detail for 243 deleted sessions made this profile's rollup
+  about 1.5 MB (the previous aggregate-only file was about 117 KB); that is the disk
+  cost of exact restoration and merge.
 * **No age expiry.** The rollup no longer expires after 24 hours. Switching to a
   different persistence store uses a different file rather than mixing old splits into
   the new store.
@@ -257,8 +260,17 @@ An audit on the real corpus measured the 0.11-era foreground scan at 1,143 ms, w
 roughly 0.9–1.0 s spent in 137 per-session `persistence.stat()` calls. In 0.12 one
 `persistence.list()` call per scan (about 45–53 ms on that corpus) supplies the same
 revision and size metadata. The test suite asserts that the unchanged path makes no
-per-session `stat()` calls. These are component measurements, not a new end-to-end
-0.12 benchmark; no end-to-end millisecond figures for 0.12 are claimed.
+per-session `stat()` calls.
+
+Measured with 0.12.0 on DSH 0.4.0-rc.1 against the real profile (171 listed sessions,
+243 itemized tombstones, a 1.5 MB rollup): an idle `/summary` answered in 3.7–7.5 ms;
+an explicit click's `/refresh` took 70–93 ms over HTTP, of which the internal scan was
+57–79 ms with **zero log decodes** and all 171 sessions reused; in the real browser the
+button went to "Updating…" within about 16 ms and was restored to an available
+"Refresh" after 81–95 ms. The startup warm-up on that profile still decoded 8 new or
+changed logs (about 1.6 s in the last isolated preview); that is the cold-read path,
+not the steady-state click path. The 1.5 MB rollup's unchanged-content check and
+serialization cost about 8–10 ms of those scans.
 
 The following operation measurements are from the 0.11 era. They explain why avoiding
 a log decode matters, but they are **not** a 0.12 end-to-end result:
@@ -276,8 +288,8 @@ a log decode matters, but they are **not** a 0.12 end-to-end result:
 fold/observe APIs. A large single compressed log frame can still decode synchronously
 on the Host for hundreds of milliseconds, causing a brief stall. The new design reduces
 repeated log work and moves ordinary backlog derivation behind foreground work, but it
-does not eliminate that single-frame cost. Browser work and the end-to-end latency of
-0.12 have not been re-measured yet.
+does not eliminate that single-frame cost. The steady-state click path above was
+measured end to end in a real browser; a cold or changed log still pays for its decode.
 
 ## Accessibility and interaction
 

@@ -13,14 +13,17 @@ import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 import { apply, CHANNEL, Config } from '../lib/index.js';
 
-test('the Host Config schema projects sidebarOrder to the browser as a volatile field', () => {
+test('the Host Config schema projects sidebarOrder and showEfficiency to the browser as volatile fields', () => {
   const defaults = Config({});
   assert.equal(typeof defaults.sidebarOrder.get, 'function', 'sidebarOrder must be a synced Config ref');
   assert.equal(defaults.sidebarOrder.get(), 50);
+  assert.equal(typeof defaults.showEfficiency.get, 'function', 'showEfficiency must be a synced Config ref');
+  assert.equal(defaults.showEfficiency.get(), true);
   assert.equal(defaults.maxModels, 8);
   assert.equal(defaults.retainSessions, true);
-  const configured = Config({ sidebarOrder: 60, maxModels: 4, retainSessions: false });
+  const configured = Config({ sidebarOrder: 60, maxModels: 4, retainSessions: false, showEfficiency: false });
   assert.equal(configured.sidebarOrder.get(), 60, 'a configured value is visible through the live ref');
+  assert.equal(configured.showEfficiency.get(), false, 'the documented hide switch reaches the browser half');
   assert.equal(configured.maxModels, 4, 'ordinary fields stay plain Host values');
   assert.equal(configured.retainSessions, false);
   assert.equal(Config({ sidebarOrder: -5 }).sidebarOrder.get(), -5, 'any finite number is accepted');
@@ -357,7 +360,7 @@ test('a settlement with no panel attached starts no scan', async () => {
   const mounted = mount({ sessionQuery, cachePath: null, aggregateTtlMs: 0 }, { projections });
   await new Promise((resolve) => setTimeout(resolve, 300));
   const before = listings;
-  listener({}, 'tokenUsage', {}, 1);
+  listener({ id: 'panel-test' }, 'tokenUsage', { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 1 }, 1);
   await new Promise((resolve) => setTimeout(resolve, 1100));
   assert.equal(listings, before, 'no panel is attached, so the settlement must not scan');
 
@@ -371,7 +374,7 @@ test('a settlement with no panel attached starts no scan', async () => {
     end() {},
   };
   await mounted.route.handler({ method: 'GET', url: CHANNEL + '/events', headers: {}, on: () => {} }, res);
-  listener({}, 'tokenUsage', {}, 2);
+  listener({ id: 'panel-test' }, 'tokenUsage', { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 2 }, 2);
   await new Promise((resolve) => setTimeout(resolve, 1300));
   assert.ok(listings > before, 'with a panel attached the settlement scans');
   assert.ok(frames.some((frame) => frame.startsWith('event: changed')), 'and the panel is told');
@@ -532,7 +535,7 @@ test('a persistence flush for a still-live session is left to the projection fee
   mounted.dispose();
 });
 
-test('a hidden durable change from flush is point-checked and pushed without a full listing', async () => {
+test('a hidden durable change from flush is reconciled from the scan listing and pushed', async () => {
   const checked = [];
   let lists = 0;
   const persistence = {
@@ -566,13 +569,13 @@ test('a hidden durable change from flush is point-checked and pushed without a f
   await mounted.route.handler({ method: 'GET', url: CHANNEL + '/events', headers: {}, on: () => {} }, res);
   mounted.emit('session-persistence/flush', ['gone']);
   await new Promise((resolve) => setTimeout(resolve, 1250));
-  assert.deepEqual(checked, ['gone'], 'the named durable change is checked by point stat');
-  assert.equal(lists, 1, 'no second full-store listing is needed');
+  assert.deepEqual(checked, [], 'no per-id stat is needed while the scan already holds a full store listing');
+  assert.equal(lists, 2, 'the follow-up scan takes one store listing that serves the revision map and backfill');
   assert.ok(frames.some((frame) => frame.startsWith('event: changed')), 'the reconciled result reaches the panel');
   mounted.dispose();
 });
 
-test('a hidden durable flush with no panel is remembered and checked on the next summary', async () => {
+test('a hidden durable flush with no panel is remembered and checked by the next summary scan', async () => {
   const checked = [];
   let lists = 0;
   const persistence = {
@@ -603,8 +606,8 @@ test('a hidden durable flush with no panel is remembered and checked on the next
   assert.equal(value.stale, true, 'the durable change still makes the cached answer stale');
   assert.equal(value.pending, true, 'and schedules the follow-up scan');
   await new Promise((resolve) => setTimeout(resolve, 200));
-  assert.deepEqual(checked, ['hidden'], 'the next summary point-checks only the changed id');
-  assert.equal(lists, 1, 'still no full-store listing');
+  assert.deepEqual(checked, [], 'the summary scan uses its single store listing instead of per-id stats');
+  assert.equal(lists, 2, 'the summary starts one scan with one store listing');
   mounted.dispose();
 });
 
@@ -641,4 +644,37 @@ test('the alpha.2 timer helper owns the debounce and is cancelled on unload', as
   assert.equal(scheduled[0].cancelled, true, 'unload cancels the warm-up timer');
   assert.equal(debounce.cancelled, true, 'unload cancels the pending change debounce');
   assert.equal(mounted.eventCount('session-persistence/flush'), 0, 'unload releases the flush subscription');
+});
+
+test('unload and peer abort close open event streams', async () => {
+  const sessionQuery = {
+    listSessions: async () => [],
+    listEvents: async () => [],
+    readSession: async () => { throw new Error('no sessions'); },
+  };
+  const mounted = mount(
+    { sessionQuery, cachePath: null, aggregateTtlMs: 60_000 },
+    { projections: { onChanged: () => () => {} } },
+  );
+  const makeStream = () => ({
+    statusCode: 0,
+    headers: {},
+    ended: false,
+    writeHead(status, headers) { this.statusCode = status; this.headers = headers; },
+    write() {},
+    end() { this.ended = true; },
+  });
+  const request = { method: 'GET', url: CHANNEL + '/events', headers: {}, on: () => {} };
+  const aborted = makeStream();
+  const controller = new AbortController();
+  await mounted.route.handler({ ...request }, aborted, { signal: controller.signal });
+  assert.equal(aborted.ended, false, 'a live peer keeps its stream open');
+  controller.abort();
+  assert.equal(aborted.ended, true, 'aborting the peer signal actually closes the stream');
+
+  const lingering = makeStream();
+  await mounted.route.handler({ ...request }, lingering);
+  assert.equal(lingering.ended, false);
+  mounted.dispose();
+  assert.equal(lingering.ended, true, 'unloading the plugin closes every remaining stream');
 });

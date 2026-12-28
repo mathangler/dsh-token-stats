@@ -126,6 +126,15 @@ function loadClient(activeLocale = 'zh', options = undefined) {
         useState: (initial) => [initial, () => {}],
         useRef: (initial) => ({ current: initial === undefined ? null : initial }),
         useEffect: () => {},
+        // Direct component invocation in these tests renders once: the memo hooks may
+        // simply evaluate, and memo is the identity wrapper.
+        useMemo: (fn) => fn(),
+        useCallback: (fn) => fn,
+        // Direct render is one snapshot; the synced-config hook should therefore read
+        // the ref's current value at render time (a real React subscribes as well).
+        useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(),
+        memo: (component) => component,
+        Fragment: 'fragment',
       };
     }
     throw new Error('unexpected require: ' + name);
@@ -133,6 +142,130 @@ function loadClient(activeLocale = 'zh', options = undefined) {
   mod.apply(ctx, options);
 
   return { mod, doc, scans, styleTags, observers, timers, fire: (records) => callback(records), registrations, localeRegisters, injected, effects, fake: (label) => makeNavRow(scans, label) };
+}
+
+/** Minimal deterministic timer queue for executing the controller's real timers. */
+function makeTimers() {
+  let now = 0;
+  let nextId = 1;
+  const tasks = new Map();
+  return {
+    setTimeout(fn, ms) {
+      const id = nextId;
+      nextId += 1;
+      tasks.set(id, { fn, at: now + Math.max(0, Number(ms) || 0), every: 0 });
+      return id;
+    },
+    clearTimeout(id) { tasks.delete(id); },
+    setInterval(fn, ms) {
+      const every = Math.max(1, Number(ms) || 1);
+      const id = nextId;
+      nextId += 1;
+      tasks.set(id, { fn, at: now + every, every });
+      return id;
+    },
+    clearInterval(id) { tasks.delete(id); },
+    advance(ms) {
+      const target = now + ms;
+      for (;;) {
+        let bestId = null;
+        let best = null;
+        for (const [id, task] of tasks) {
+          if (task.at > target) continue;
+          if (best === null || task.at < best.at || (task.at === best.at && id < bestId)) {
+            best = task;
+            bestId = id;
+          }
+        }
+        if (best === null) break;
+        now = best.at;
+        if (best.every > 0) best.at = now + best.every;
+        else tasks.delete(bestId);
+        best.fn();
+      }
+      now = target;
+    },
+    pending() { return tasks.size; },
+    now() { return now; },
+  };
+}
+
+/** A promise the test resolves by hand. */
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+/** Smallest valid host payload for controller tests. */
+function testPayload(generatedAt, extra) {
+  return Object.assign({
+    generatedAt,
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [],
+    days: [],
+    range: { first: null, last: null },
+  }, extra || {});
+}
+
+/** Stable stand-ins for the controller's localized failure text. */
+function localizeFailureForTest(result) {
+  const map = {
+    timeout: 'TIMEOUT',
+    network: 'NETWORK',
+    badResponse: 'BAD RESPONSE',
+    unexpected: 'UNEXPECTED',
+    noData: 'NO DATA',
+  };
+  if (result !== null && result !== undefined && map[result.code] !== undefined) return map[result.code];
+  const message = result !== null && result !== undefined && result.error !== undefined ? String(result.error) : '';
+  return message === '' ? 'UNEXPECTED' : 'HOST: ' + message;
+}
+
+/**
+ * Build a real controller with fake timers, a deferred call log and state/press history.
+ * Resolve one call with `await h.resolve(index, value)`; `flush()` lets promise handlers run.
+ */
+function makeControllerHarness(options = {}) {
+  const timers = makeTimers();
+  const calls = [];
+  const states = [];
+  const presses = [];
+  let visible = options.visible !== undefined ? options.visible : true;
+  const { __test } = loadClient().mod;
+  const controller = __test.createRefreshController(Object.assign({
+    call(method, args, callOptions) {
+      const pending = deferred();
+      const entry = { method, args, options: callOptions, pending, settled: false };
+      calls.push(entry);
+      return pending.promise.then((value) => { entry.settled = true; return value; });
+    },
+    localizeFailure: localizeFailureForTest,
+    onState: (state) => states.push(state),
+    onPress: (press) => presses.push(press),
+    isVisible: () => visible,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    setInterval: timers.setInterval,
+    clearInterval: timers.clearInterval,
+  }, options.initialPayload !== undefined ? { initialPayload: options.initialPayload } : {}));
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  return {
+    __test,
+    timers,
+    calls,
+    states,
+    presses,
+    controller,
+    flush,
+    setVisible(next) { visible = next; },
+    lastPress() { return presses.length === 0 ? { busy: false, refreshing: false } : presses[presses.length - 1]; },
+    async resolve(index, value) {
+      calls[index].pending.resolve(value);
+      await flush();
+    },
+  };
 }
 
 test('the bundle registers itself under the package name', () => {
@@ -449,9 +582,9 @@ test('every chart renders a synthetic payload and emits its primitives', () => {
 
   const days = __test.eachDay('2026-09-04', '2026-09-06');
   const cases = [
-    ['Heatmap', { t, model, metric: 'all' }, ['div']],
-    ['WeeklyBars', { t, model, metric: 'all' }, ['svg', 'rect']],
-    ['TrendChart', { t, model, metric: 'all', days }, ['svg', 'path', 'rect', 'circle']],
+    ['HeatGrid', { t, model, metric: 'all' }, ['div']],
+    ['WeeklyPlot', { t, model, metric: 'all' }, ['svg', 'rect']],
+    ['TrendPlot', { t, model, metric: 'all', days }, ['svg', 'path', 'rect', 'circle']],
     ['DonutChart', { t, model, metric: 'all', days }, ['svg', 'path', 'text']],
   ];
   for (const [name, props, expected] of cases) {
@@ -466,16 +599,16 @@ test('every chart renders a synthetic payload and emits its primitives', () => {
   // Content checks: a chart that renders the right tags but no data is still broken.
   const donut = types(__test.components.DonutChart({ t, model, metric: 'all', days }));
   assert.ok(countOf(donut, 'path') >= 2, 'the ring must draw a segment per model');
-  const heat = types(__test.components.Heatmap({ t, model, metric: 'all' }));
+  const heat = types(__test.components.HeatGrid({ t, model, metric: 'all' }));
   // Unmeasured (the shim exposes no ResizeObserver) the grid assumes a typical
-  // card. Count real cells, not the structural wrappers around them: the legend
-  // adds five cells of its own, and the rest must be whole weeks.
-  const heatCells = classCount(__test.components.Heatmap({ t, model, metric: 'all' }), 'dts-cell');
+  // card. Count real cells, not the structural wrappers around them; the color
+  // legend lives in the section header so it does not add cells here.
+  const heatCells = classCount(__test.components.HeatGrid({ t, model, metric: 'all' }), 'dts-cell');
   assert.ok(heatCells >= 12 * 7, 'the heatmap must cover at least 12 weeks of cells, saw ' + heatCells);
   assert.ok(heatCells <= 53 * 7, 'the heatmap window must stay bounded, saw ' + heatCells);
   assert.equal(heatCells % 7, 0, 'the grid must be whole weeks, saw ' + heatCells);
   assert.ok(countOf(heat, 'div') > 0);
-  const weekly = types(__test.components.WeeklyBars({ t, model, metric: 'all' }));
+  const weekly = types(__test.components.WeeklyPlot({ t, model, metric: 'all' }));
   // One bar plus one full-height hover target per week, empty weeks included,
   // and the SAME week count as the daily grid — that is what keeps the two
   // views' time ranges aligned and the bars wide.
@@ -484,7 +617,7 @@ test('every chart renders a synthetic payload and emits its primitives', () => {
   assert.ok(sharedWeeks < 53, 'the shared window must be narrower than a fixed year, saw ' + sharedWeeks);
   const cumulative = null;
   void cumulative;
-  const trend = types(__test.components.TrendChart({ t, model, metric: 'all', days }));
+  const trend = types(__test.components.TrendPlot({ t, model, metric: 'all', days }));
   assert.ok(countOf(trend, 'path') >= 2, 'one polyline per model with data');
   // One baseline plus a tick mark per labelled x (three buckets here).
   assert.ok(countOf(trend, 'line') >= 3, 'the axis must draw tick marks, saw ' + countOf(trend, 'line'));
@@ -688,7 +821,7 @@ test('an unmeasured panel reserves no height and never overflows its slot', () =
       if (node.type === 'svg') found.push(node);
       walk(node.children);
     };
-    walk(__test.components.WeeklyBars({ t, model, metric: 'all', width }));
+    walk(__test.components.WeeklyPlot({ t, model, metric: 'all', width }));
     return found[0];
   };
   assert.equal(svgOf(0).props.style.width, '100%', 'an unmeasured chart must stay inside its slot');
@@ -776,10 +909,10 @@ test('a wide measured slot fills with more weeks and the pager window follows it
   assert.equal(heat.props.width, 928, 'the heatmap gets the measured slot width');
   const geometry = __test.gridGeometry(928);
   assert.equal(geometry.weeks, 31);
-  const cells = collectAll(heat.type(heat.props))
-    .filter((node) => typeof node.props.className === 'string' && node.props.className.split(' ').includes('dts-cell'));
-  assert.equal(cells.length, 31 * 7, 'a 928px slot fills with 31 whole weeks');
-  const block = collectAll(heat.type(heat.props)).find((node) => node.props.className === 'dts-heat');
+    const cells = collectAll(__test.components.HeatGrid(heat.props))
+      .filter((node) => typeof node.props.className === 'string' && node.props.className.split(' ').includes('dts-cell'));
+    assert.equal(cells.length, 31 * 7, 'a 928px slot fills with 31 whole weeks');
+    const block = collectAll(__test.components.HeatGrid(heat.props)).find((node) => node.props.className === 'dts-heat');
   assert.equal(block.props.style.width, geometry.gridWidth + 'px', 'the grid uses its full computed width');
   const range = all.find((node) => node.props.className === 'dts-page-range');
   assert.ok(range !== undefined, 'the pager label is rendered');
@@ -805,8 +938,8 @@ test('the two day-scale views derive one window from a passed width', () => {
 
   for (const width of [420, 560, 900, 1400]) {
     const geometry = __test.gridGeometry(width);
-    const heatTree = __test.components.Heatmap({ t, model, metric: 'all', width });
-    const barTree = __test.components.WeeklyBars({ t, model, metric: 'all', width });
+    const heatTree = __test.components.HeatGrid({ t, model, metric: 'all', width });
+    const barTree = __test.components.WeeklyPlot({ t, model, metric: 'all', width });
     const cells = collect(heatTree).filter(isCell);
     assert.equal(cells.length, geometry.weeks * 7, 'the daily grid must use the passed width at ' + width + 'px');
     assert.equal(countOf(barTree, 'rect'), geometry.weeks * 2, 'the weekly view must use the same window at ' + width + 'px');
@@ -846,7 +979,7 @@ test('a week sits exactly under its seven days', () => {
     // between every pair, so the block's width has to be exactly that sum.
     const sum = geometry.gutter + geometry.gap * geometry.weeks + geometry.weeks * geometry.cell;
     assert.ok(Math.abs(geometry.gridWidth - sum) < 1e-6, 'the block must be the width the grid lays out at ' + width + 'px');
-    const bars = collect(__test.components.WeeklyBars({ t, model, metric: 'all', width }))
+    const bars = collect(__test.components.WeeklyPlot({ t, model, metric: 'all', width }))
       .filter((node) => typeof node.props.className === 'string' && node.props.className.split(' ').includes('dts-week-bar'));
     assert.equal(bars.length, geometry.weeks, 'one bar per week at ' + width + 'px');
     // A bar is inset inside its column — the gap the reader asked for — but its
@@ -1032,7 +1165,7 @@ test('heat cells are painted with an OKLab blue-500 mix, not opacity', () => {
     range: { first: day, last: day },
   };
   const model = __test.prepare(payload);
-  const tree = __test.components.Heatmap({ t, model, metric: 'all' });
+  const tree = __test.components.HeatGrid({ t, model, metric: 'all' });
   const lit = collectAll(tree).filter((node) => typeof node.props.className === 'string'
     && node.props.className.split(' ').includes('dts-cell-on'));
   assert.equal(lit.length, 1, 'exactly the one active day is painted');
@@ -1184,8 +1317,8 @@ test('a page moves both day-scale views to the same older window', () => {
 
   // The newest window shows the recent day only; the older page shows the old one only,
   // and both keep the same number of days so the grid is the same shape.
-  const newest = cellsOf(__test.components.Heatmap({ t, model, metric: 'all' }));
-  const moved = cellsOf(__test.components.Heatmap({ t, model, metric: 'all', startDate: pageStart }));
+  const newest = cellsOf(__test.components.HeatGrid({ t, model, metric: 'all' }));
+  const moved = cellsOf(__test.components.HeatGrid({ t, model, metric: 'all', startDate: pageStart }));
   assert.equal(newest.length, __test.heatmapWeeks() * 7);
   assert.equal(moved.length, newest.length, 'a page must not change the window length');
   assert.ok(newest.find((cell) => cell.key === recent).on, 'the recent day is lit in the newest window');
@@ -1196,8 +1329,8 @@ test('a page moves both day-scale views to the same older window', () => {
   // The bars follow the same start, so week i still sits under heatmap column i.
   const barsOf = (tree) => collectAll(tree).filter((node) => node.type === 'rect'
     && typeof node.props.className === 'string' && node.props.className.includes('dts-week-bar'));
-  const barsNewest = barsOf(__test.components.WeeklyBars({ t, model, metric: 'all' }));
-  const barsMoved = barsOf(__test.components.WeeklyBars({ t, model, metric: 'all', startDate: pageStart }));
+  const barsNewest = barsOf(__test.components.WeeklyPlot({ t, model, metric: 'all' }));
+  const barsMoved = barsOf(__test.components.WeeklyPlot({ t, model, metric: 'all', startDate: pageStart }));
   assert.equal(barsNewest.length, __test.heatmapWeeks(), 'one bar per week');
   assert.equal(barsMoved.length, barsNewest.length, 'the same window length on every page');
   const heightOf = (bar) => Number(bar.props.height);
@@ -1555,35 +1688,35 @@ test('the detail table lists the newest days of the period, and says so', () => 
     assert.ok(source.includes('.dts-eff-table th{font-weight:400;text-align:left'), 'the first column header is still left-aligned');
   });
 
-  /**
-   * The refresh paths, pinned on the source (the shim cannot run effects): a push frame
- * asks for the fresh answer, not for another scan; the timer is a minute-long backstop
- * that also only reads; and a reconnect asks once.
+/**
+ * The transport/controller contract. Behaviour (coalescing, release, timeout) is covered
+ * below with a real controller and fake timers; these assertions only pin the wiring
+ * that the static shim cannot exercise: automatic triggers all read `summary`, only a
+ * press starts `refresh`, and the poll is one timer switched by stream health.
  */
-test('a push frame reads the fresh answer; reconnects and the backstop reconcile', () => {
-  assert.match(source, /const AUTO_REFRESH_MS = 60000;/, 'the backstop tick is a minute');
+test('automatic triggers read summary, only a press refreshes, and the poll is one switched timer', () => {
+  assert.match(source, /const AUTO_REFRESH_MS = 60000;/, 'the healthy-stream backstop is a minute');
   assert.match(source, /const FALLBACK_POLL_MS = 12000;/, 'a broken stream falls back to a 12s poll');
-  assert.ok(source.includes("addEventListener('changed', onChanged)"), 'the changed handler is attached');
-  const changedAt = source.indexOf('const onChanged = () => {');
-  assert.ok(changedAt > 0, 'the changed handler exists');
-  const changed = source.slice(changedAt, changedAt + 240);
-  assert.ok(changed.includes('load(false, 0, true)'), 'the changed handler reads without forcing, saw ' + changed.replace(/\s+/g, ' '));
-  assert.ok(!changed.includes('load(true'), 'and never forces a scan');
-  const tickAt = source.indexOf('const tick = () => {');
-  assert.ok(tickAt > 0, 'the backstop tick exists');
-  const tick = source.slice(tickAt, tickAt + 160);
-  assert.ok(tick.includes('load(true, 0, true)'), 'the minute backstop performs a quiet forced reconcile');
-  assert.ok(source.includes("addEventListener('open', onOpen)"), 'a reconnect asks once on open');
-  const openAt = source.indexOf('const onOpen = () => {');
-  assert.ok(openAt > 0, 'the open handler exists');
-  const open = source.slice(openAt, openAt + 240);
-  assert.ok(open.includes('load(true, 0, true)'), 'a reconnect reconciles instead of only reading cache');
-  assert.ok(source.includes("addEventListener('error', onError)"), 'stream errors clear the open flag');
-  const fallbackAt = source.indexOf('const fallback = () => {');
-  assert.ok(fallbackAt > 0, 'the degraded poll exists');
-  const fallback = source.slice(fallbackAt, fallbackAt + 360);
-  assert.ok(fallback.includes('streamOpen.current !== true') && fallback.includes('load(true, 0, true)'),
-    'when the stream is not open the fallback forces a reconcile');
+  assert.match(source, /const method = force === true \? 'refresh' : 'summary';/, 'a press starts refresh; its follow-ups read summary');
+  assert.ok(source.includes("pending = call('summary', {}, { signal:"), 'every automatic request calls summary');
+  assert.ok(!source.includes("call('refresh'"), 'no other call site may force a scan');
+  assert.ok(source.includes('if (streamOpen === next) return;'), 'stream health only reschedules when it changes');
+  assert.ok(source.includes('streamOpen ? autoMs : fallbackMs'), 'one poll timer switches between 60s and 12s');
+  assert.ok(source.includes('if (!alive) return;\n          if (!isVisible()) return;\n          // Auto refresh is always a read'), 'auto polling is skipped while hidden');
+  assert.ok(source.includes('const onChanged = () => controller.changed();'), 'changed frames go through the coalescer');
+  assert.ok(source.includes('const onOpen = () => controller.open();'), 'reconnect asks the controller to read once');
+  assert.ok(source.includes('const onError = () => controller.streamError();'), 'stream errors switch to the fallback cadence');
+  const changedAt = source.indexOf('function changed() {');
+  assert.ok(changedAt > 0, 'the coalescer exists');
+  const changed = source.slice(changedAt, changedAt + 420);
+  assert.ok(changed.includes('if (quietDebounce !== null) return;'), 'a frame inside the window does not reset or duplicate the window');
+  assert.ok(changed.includes('quietDebounce = setT('), 'changed frames run on a timer (about 275ms), not on every frame');
+  assert.ok(changed.includes('startQuiet()'), 'the window ends in one quiet summary');
+  assert.ok(!changed.includes("call('refresh'"), 'a change frame never forces a scan');
+  assert.ok(source.includes('function open() {\n        if (!alive) return;\n        setStreamOpen(true);\n        if (isVisible()) quietNow();'),
+    'SSE open is a quiet read after switching the cadence');
+  assert.ok(source.includes('function visible() {\n        if (!alive || !isVisible()) return;\n        quietNow();'),
+    'a background tab does not trigger a read');
 });
 
 test('foreground pending keeps the long polling budget while maintenance alone does not hold refresh feedback', () => {
@@ -1615,22 +1748,28 @@ test('foreground pending keeps the long polling budget while maintenance alone d
   assert.ok(source.includes("title: t('catchingUp')"), 'the single status slot carries its full wording as a tooltip');
 });
 
-test('client refresh logic versions answers and queues, rather than drops, updates during a press', () => {
+test('client refresh controller versions answers, queues quiet work and guards the button', () => {
   // The browser shim never runs effects, so these concurrency guards are pinned on
-  // the source: only the newest request may apply or schedule, a press keeps quiet
-  // updates queued and flushes one afterwards, and follow-up timers are cleared
-  // before replacement.
-  assert.ok(source.includes('const request = ++requestSeq.current;'), 'each request gets a ticket');
-  assert.ok(source.includes('requestSeq.current === request'), 'only the newest request may write state');
-  assert.ok(source.includes('queuedQuiet.current = true;'), 'a quiet trigger during a press is remembered');
-  assert.ok(source.includes('if (alive.current !== false) load(false, 0, true, 0);'), 'and flushed after the press settles');
-  assert.ok(source.includes('scheduleFollowUp(() => load(false, tries + 1, isQuiet, ticket)'), 'a press follow-up keeps its owner ticket');
-  assert.ok(source.includes('if (ticket !== 0 && pressOwner.current === ticket) setRefreshing(true);'), 'only a press chain turns the spinner back on');
-  assert.ok(source.includes('if (generatedAt >= appliedAt.current)'), 'an older aggregate cannot overwrite a newer one');
-  const timerAt = source.indexOf('const scheduleFollowUp = (fn, delay) => {');
-  assert.ok(timerAt > 0, 'one follow-up scheduler exists');
-  const timer = source.slice(timerAt, timerAt + 300);
-  assert.ok(timer.includes('clearTimeout(timer.current)'), 'a new follow-up replaces the old timer');
+  // the source; the state machine itself is executed with fake timers and deferred
+  // responses in the controller tests below.
+  assert.ok(source.includes('function createRefreshController(options) {'), 'the state machine is a React-free controller');
+  assert.ok(source.includes('createRefreshController,'), 'and is exported through __test');
+  assert.ok(source.includes('pressSeq += 1;'), 'each press gets a fresh owner ticket');
+  assert.ok(source.includes('if (ticket === 0 || pressOwner !== ticket) return;'), 'only the owning press may release feedback');
+  assert.ok(source.includes('if (!alive || pressOwner !== ticket || pressReq !== requestId) return;'), 'a superseded press response is ignored');
+  assert.ok(source.includes('queuedQuiet = true;'), 'a quiet trigger during a press is remembered');
+  assert.ok(source.includes('if (alive && queuedQuiet) {'), 'and flushed after the press settles');
+  assert.ok(source.includes('if (quietPending) {'), 'quiet triggers during an in-flight summary coalesce into one pending read');
+  assert.ok(source.includes('if (generatedAt < appliedAt) return;'), 'an older aggregate cannot move the numbers backwards');
+  assert.ok(source.includes('if (pressOwner !== 0) { queuedQuiet = true; return; }'), 'quiet never interrupts a press chain');
+  assert.ok(source.includes('pressTries = tries + 1;'), 'follow-ups keep their chain budget');
+  assert.ok(source.includes('const controller = newAbort();'), 'each request owns an AbortController');
+  assert.ok(source.includes("code: 'timeout'"), 'a timeout is folded into a failure result');
+  assert.ok(source.includes('AbortController'), 'the transport aborts fetch');
+  assert.ok(source.includes("role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true'"), 'the status slot is a live region');
+  assert.ok(source.includes("'aria-disabled': pressing ? 'true' : undefined"), 'the refresh button stays focusable');
+  assert.ok(source.includes("'aria-busy': pressing ? 'true' : undefined"), 'and announces its busy state');
+  assert.ok(!source.includes('disabled: busy || refreshing'), 'the refresh button is no longer natively disabled');
 });
 
 test('durations read in the unit a person would use', () => {
@@ -1643,4 +1782,673 @@ test('durations read in the unit a person would use', () => {
   assert.equal(__test.formatDuration(2.5 * 3_600_000), '2.5h');
   assert.equal(__test.formatDuration(12 * 3_600_000), '12h', 'a whole number of hours keeps no decimal');
   assert.equal(__test.formatDuration(Number.NaN), '\u2014');
+});
+
+test('unit formatting promotes at the rounding boundary in both locales', () => {
+  const { __test } = loadClient().mod;
+  const en = (key) => __test.EN[key];
+  const zh = (key) => __test.ZH[key];
+  assert.equal(__test.formatUnits(999_499, en), '999K');
+  assert.equal(__test.formatUnits(999_500, en), '1M', '999.5K must not read 1000K');
+  assert.equal(__test.formatUnits(999_999, en), '1M');
+  assert.equal(__test.formatUnits(999_500_000, en), '1B', '999.5M must not read 1000M');
+  assert.equal(__test.formatUnits(999_999_999, en), '1B');
+  assert.equal(__test.formatUnits(999_950_000, en), '1B');
+  assert.equal(__test.formatUnits(99_999_999, zh), '1亿', '9999.9999万 must not read 10000万');
+  assert.equal(__test.formatUnits(99_995_000, zh), '1亿');
+  assert.equal(__test.formatUnits(99_994_999, zh), '9999万');
+  assert.equal(__test.formatUnits(12_345, en), '12.3K');
+  assert.equal(__test.formatUnits(12_345, zh), '1.23万');
+  assert.equal(__test.formatUnits(9_000, zh), '9千');
+  assert.equal(__test.formatUnits(9_999, zh), '1万');
+});
+
+test('model color slots are deterministic, stable across rank changes and distinct', () => {
+  const { __test } = loadClient().mod;
+  const keys = ['p/a', 'p/b', 'p/c', 'p/d'];
+  const first = __test.assignModelColors(keys);
+  const reversed = __test.assignModelColors([...keys].reverse());
+  assert.deepEqual([...first.entries()].sort(), [...reversed.entries()].sort(), 'a cold load is order independent');
+  const used = [...first.values()];
+  assert.equal(new Set(used).size, used.length, 'four models get four distinct slots');
+  assert.ok(used.every((slot) => slot >= 0 && slot < __test.MODEL_COLOR_SLOTS));
+
+  // A usage rank swap keeps every existing model on its old slot.
+  const swapped = __test.assignModelColors(['p/d', 'p/b', 'p/a', 'p/c'], first);
+  for (const key of keys) assert.equal(swapped.get(key), first.get(key), key + ' changed color on a rank swap');
+
+  // A new model takes a free slot and does not recolor the existing models.
+  const added = __test.assignModelColors(['p/new', 'p/d', 'p/b', 'p/a', 'p/c'], first);
+  for (const key of keys) assert.equal(added.get(key), first.get(key), key + ' changed color when a model was added');
+  assert.ok(!used.includes(added.get('p/new')), 'the new model must take an unused slot');
+  const special = __test.assignModelColors(['p/a', '__other__', '__unknown__'], first);
+  assert.equal(special.get('__other__'), 8, 'folded slices stay neutral');
+  assert.equal(special.get('__unknown__'), 8, 'unattributed slices stay neutral');
+});
+
+test('tooltip placement flips and clamps inside the viewport', () => {
+  const { __test } = loadClient().mod;
+  const viewport = { width: 1000, height: 800 };
+  const size = { width: 200, height: 100 };
+  const above = __test.placeTooltip({ x: 500, y: 400 }, size, viewport);
+  assert.equal(above.placement, 'above');
+  assert.equal(above.left, 400);
+  assert.equal(above.top, 290);
+  const below = __test.placeTooltip({ x: 500, y: 20 }, size, viewport);
+  assert.equal(below.placement, 'below', 'no room above flips below');
+  assert.equal(below.top, 30);
+  const leftEdge = __test.placeTooltip({ x: 10, y: 400 }, size, viewport);
+  assert.equal(leftEdge.horizontal, 'right');
+  assert.equal(leftEdge.left, 10);
+  const rightEdge = __test.placeTooltip({ x: 990, y: 400 }, size, viewport);
+  assert.equal(rightEdge.horizontal, 'left');
+  assert.equal(rightEdge.left, 790);
+  const tiny = __test.placeTooltip({ x: 5, y: 5 }, { width: 5000, height: 5000 }, { width: 200, height: 150 });
+  assert.equal(tiny.left, 8);
+  assert.equal(tiny.top, 8);
+  assert.ok(tiny.left + 5000 <= 200 || tiny.left === 8, 'oversized tips are clamped to the margin');
+});
+
+test('payload.today anchors presets, the pager and heat cells over the browser date', () => {
+  const { __test } = loadClient().mod;
+  const today = '2025-03-05';
+  const model = __test.prepare({
+    generatedAt: 0,
+    today,
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [10, 0, 0, 0] }],
+    days: [{ d: today, b: [10, 0, 0, 0], m: [[0, 10, 0, 0, 0]] }],
+    range: { first: today, last: today },
+  });
+  assert.equal(model.today, today);
+  assert.deepEqual(__test.presetRange('7', model, today), { from: '2025-02-27', to: today });
+  assert.deepEqual(__test.presetRange('today', model, today), { from: today, to: today });
+  assert.equal(__test.presetRange('year', model, today).from, '2025-01-01');
+  const pager = __test.pagerFor(model, 'all', 18, today);
+  const day = __test.parseDay(today);
+  assert.equal(__test.dayKeyOf(pager.start), __test.dayKeyOf(__test.addDays(day, -((day.getDay() + 6) % 7) - 7 * 17)));
+
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const cells = collectAll(__test.components.HeatGrid({ t, model, metric: 'all', today }))
+    .filter((node) => node.props !== undefined && typeof node.props.className === 'string'
+      && node.props.className.split(' ').includes('dts-cell'));
+  const todayCell = cells.find((node) => node.props.key === today);
+  assert.ok(todayCell !== undefined, 'the payload today is inside the default window');
+  assert.equal(todayCell.props['data-future'], '0');
+  const tomorrow = cells.find((node) => node.props.key === '2025-03-06');
+  assert.ok(tomorrow !== undefined && tomorrow.props['data-future'] === '1', 'days after payload.today are future');
+  assert.ok(!cells.some((node) => node.props.key === '2025-03-10'), 'the grid still ends with the host week');
+});
+
+test('the panel cards use payload.today instead of the browser date', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const today = '2025-03-05';
+  __test.seedPayload({
+    generatedAt: 123,
+    today,
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [10, 0, 0, 0] }],
+    days: [{ d: today, b: [10, 0, 0, 0], m: [[0, 10, 0, 0, 0]] }],
+    range: { first: today, last: today },
+  });
+  const tree = __test.createPanel({}, { translate: t, subscribeLocale: () => () => {} })();
+  const cards = collectAll(tree).filter((node) => node.type === __test.components.Card);
+  const todayCard = cards.find((node) => node.props.label === __test.ZH.statToday);
+  const weekCard = cards.find((node) => node.props.label === __test.ZH.statWeek);
+  assert.equal(todayCard.props.sub, today);
+  assert.equal(weekCard.props.sub, '2025-02-27 \u2192 2025-03-05');
+  const range = collectAll(tree).find((node) => node.type === __test.components.EfficiencySection);
+  assert.equal(range.props.today, today, 'the efficiency card receives the same anchor');
+});
+
+test('efficiency hints follow the selected metric and active days follow its usage', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const today = '2025-03-05';
+  const model = __test.prepare({
+    generatedAt: 0,
+    today,
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [100, 5, 7, 0] }],
+    days: [
+      { d: '2025-03-03', b: [0, 0, 7, 0], m: [[0, 0, 0, 7, 0]], s: { turns: 1, steps: 1, toolMs: 1000, llmMs: 1000, open: 0 } },
+      { d: '2025-03-04', b: [0, 5, 0, 0], m: [[0, 0, 5, 0, 0]], s: { turns: 1, steps: 1, toolMs: 1000, llmMs: 1000, open: 0 } },
+      { d: today, b: [100, 0, 0, 0], m: [[0, 100, 0, 0, 0]], s: { turns: 1, steps: 2, toolMs: 1000, llmMs: 1000, open: 0 } },
+    ],
+    range: { first: '2025-03-03', last: today },
+  });
+  assert.equal(__test.activeDaysFor(model, 'all'), 3, 'every day with any token is active under all');
+  assert.equal(__test.activeDaysFor(model, 'input'), 1);
+  assert.equal(__test.activeDaysFor(model, 'output'), 1);
+  assert.equal(__test.activeDaysFor(model, 'cacheRead'), 1);
+  assert.equal(__test.activeDaysFor(model, 'cacheWrite'), 0);
+  assert.ok(Math.abs(__test.dailyAverageFor(model, 'all') - 112 / 3) < 1e-9, 'the daily average uses all tokens over the three active days');
+  assert.equal(__test.dailyAverageFor(model, 'input'), 100, 'input average uses its own total and its own active day');
+  assert.equal(__test.dailyAverageFor(model, 'output'), 5);
+  assert.equal(__test.dailyAverageFor(model, 'cacheRead'), 7);
+  assert.equal(__test.dailyAverageFor(model, 'cacheWrite'), 0, 'a caliber with no usage cannot divide by zero');
+
+  const tree = __test.components.EfficiencySection({
+    t, model, metric: 'input', preset: '7', today, onPreset: () => {},
+    rangeOptions: [{ value: 'today', label: t('rangeToday') }, { value: '7', label: t('range7') }],
+  });
+  const texts = [];
+  const walk = (node) => {
+    if (node === null || node === undefined) return;
+    if (typeof node === 'string') { texts.push(node); return; }
+    if (Array.isArray(node)) { for (const child of node) walk(child); return; }
+    walk(node.children);
+  };
+  walk(tree);
+  const joined = texts.join(' | ');
+  assert.ok(joined.includes(t('effPerTurnCaliber').replace('{metric}', t('metricInput'))),
+    'the per-turn hint must name the selected input caliber, saw ' + joined);
+  assert.ok(!joined.includes(t('effPerTurnCaliber').replace('{metric}', t('metricAll'))), 'it must not claim all tokens');
+  assert.ok(joined.includes(t('effUsageCompositionNote')), 'the composition bar is labelled as all tokens');
+});
+
+test('showEfficiency is read through plain and synced config references', () => {
+  const payload = {
+    generatedAt: 0,
+    today: '2025-03-05',
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [10, 0, 0, 0] }],
+    days: [{ d: '2025-03-05', b: [10, 0, 0, 0], m: [[0, 10, 0, 0, 0]], s: { turns: 1, steps: 1, toolMs: 1000, llmMs: 1000, open: 0 } }],
+    range: { first: '2025-03-05', last: '2025-03-05' },
+  };
+  const countFor = (options) => {
+    const loaded = loadClient('zh', options);
+    loaded.mod.__test.seedPayload(payload);
+    const panel = loaded.registrations.find((entry) => entry.name === 'settings.section').component;
+    const all = collectAll(panel());
+    return {
+      efficiency: all.filter((node) => node.type === loaded.mod.__test.components.EfficiencySection).length,
+      sections: all.filter((node) => typeof node.props.className === 'string' && node.props.className.split(' ').includes('dts-section')).length,
+    };
+  };
+  assert.equal(countFor(undefined).efficiency, 1, 'the default keeps the card');
+  assert.equal(countFor({}).efficiency, 1);
+  assert.equal(countFor({ showEfficiency: true }).efficiency, 1);
+  const hidden = countFor({ showEfficiency: false });
+  assert.equal(hidden.efficiency, 0, 'plain false hides exactly the efficiency card');
+  assert.ok(hidden.sections >= 2, 'the day and model sections remain');
+  assert.equal(countFor({ showEfficiency: { get: () => false } }).efficiency, 0, 'a synced Config reference hide works');
+  assert.equal(countFor({ showEfficiency: { get: () => true } }).efficiency, 1);
+  const synced = new Proxy({}, {
+    get: (_target, key) => ({ get: () => (key === 'showEfficiency' ? false : undefined) }),
+  });
+  assert.equal(countFor(synced).efficiency, 0, 'the current Host SyncedConfig shape reaches showEfficiency');
+
+  // A runtime config update replaces the ref's value without remounting the plugin;
+  // the next render must read the new value rather than the one seen at apply time.
+  let liveValue = true;
+  const liveConfig = new Proxy({}, {
+    get: (_target, key) => (key === 'showEfficiency'
+      ? { get: () => liveValue, subscribe: () => () => {} }
+      : undefined),
+  });
+  const live = loadClient('zh', liveConfig);
+  live.mod.__test.seedPayload(payload);
+  const livePanel = live.registrations.find((entry) => entry.name === 'settings.section').component;
+  const countLive = () => collectAll(livePanel()).filter((node) => node.type === live.mod.__test.components.EfficiencySection).length;
+  assert.equal(countLive(), 1);
+  liveValue = false;
+  assert.equal(countLive(), 0, 'a runtime showEfficiency change reaches the next render through the synced ref');
+});
+
+test('charts expose labels, one roving tab stop per plot and a live status slot', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const today = '2025-03-05';
+  const payload = {
+    generatedAt: Date.UTC(2025, 2, 5, 12, 0, 0),
+    today,
+    scope: { sessions: 2, failed: 0, retired: 0, seeded: 0 },
+    models: [
+      { key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [100, 10, 30, 0] },
+      { key: 'p/b', provider: 'p', model: 'b', name: 'Beta', buckets: [20, 4, 7, 0] },
+    ],
+    days: [
+      { d: '2025-03-04', b: [40, 6, 12, 0], m: [[0, 40, 6, 12, 0], [1, 0, 0, 0, 0]] },
+      { d: today, b: [60, 4, 18, 0], m: [[0, 60, 4, 18, 0], [1, 20, 4, 7, 0]] },
+    ],
+    range: { first: '2025-03-04', last: today },
+  };
+  const model = __test.prepare(payload);
+  const classes = (node, name) => collectAll(node).filter((entry) => entry.props !== undefined
+    && typeof entry.props.className === 'string' && entry.props.className.split(' ').includes(name));
+
+  const cells = classes(__test.components.HeatGrid({ t, model, metric: 'all', today }), 'dts-cell');
+  const tabbableCells = cells.filter((node) => node.props.tabIndex === 0);
+  assert.equal(tabbableCells.length, 1, '200+ cells must be one roving tab stop, not 200 tab stops');
+  assert.ok(cells.some((node) => node.props.role === 'img' && typeof node.props['aria-label'] === 'string'
+    && node.props['aria-label'].includes('tokens')), 'cells carry a readable date/value label');
+  assert.ok(cells.some((node) => typeof node.props['aria-label'] === 'string' && node.props['aria-label'].includes(today)),
+    'the payload today cell carries its date and value in the accessible name');
+
+  const weekly = __test.components.WeeklyPlot({ t, model, metric: 'all', today });
+  const weekHits = classes(weekly, 'dts-week-hit');
+  assert.ok(weekHits.length > 0);
+  assert.equal(weekHits.filter((node) => node.props.tabIndex === 0).length, 1, 'the weekly plot has one tab stop');
+  assert.ok(weekHits.every((node) => node.props.role === 'img' && typeof node.props['aria-label'] === 'string'));
+  assert.ok(classes(weekly, 'dts-chart').every((node) => node.props.role === 'group' && node.props['aria-label'] === t('weeklyTitle')));
+
+  const trend = __test.components.TrendPlot({ t, model, metric: 'all', days: __test.eachDay(today, today) });
+  const trendHits = classes(trend, 'dts-trend-hit');
+  assert.equal(trendHits.length, 1);
+  assert.equal(trendHits[0].props.tabIndex, 0);
+  assert.equal(trendHits[0].props.role, 'img');
+  assert.ok(trendHits[0].props['aria-label'].includes(today));
+
+  const heatWrap = collectAll(__test.components.Heatmap({ t, model, metric: 'all', today }))
+    .find((node) => node.props !== undefined && node.props.className === 'dts-chart-wrap');
+  assert.equal(heatWrap.props.role, 'group', 'chartShell now uses its label');
+  assert.equal(heatWrap.props['aria-label'], t('heatmapTitle'));
+
+  __test.seedPayload(payload);
+  const tree = __test.createPanel({}, { translate: t, subscribeLocale: () => () => {} })();
+  const nodes = collectAll(tree);
+  const live = nodes.find((node) => node.props !== undefined && node.props.role === 'status');
+  assert.ok(live !== undefined, 'the header has a persistent status slot');
+  assert.equal(live.props['aria-live'], 'polite');
+  assert.equal(live.props['aria-atomic'], 'true');
+  const button = nodes.find((node) => node.type === 'button' && node.props.className === 'dts-btn');
+  assert.ok(button !== undefined);
+  assert.equal(button.props.disabled, undefined, 'the refresh button is not natively disabled');
+  assert.ok(Object.prototype.hasOwnProperty.call(button.props, 'aria-disabled'), 'aria-disabled guards the busy state');
+  assert.ok(Object.prototype.hasOwnProperty.call(button.props, 'aria-busy'));
+  assert.equal(typeof button.props.onClick, 'function');
+  const legend = nodes.find((node) => node.props !== undefined && node.props.className === 'dts-heat-legend');
+  assert.ok(legend !== undefined, 'the daily view carries a less→more color legend');
+  assert.equal(legend.props.role, 'img');
+  const legendSwatches = collectAll(legend).filter((node) => node.type === 'i' && typeof node.props.style === 'object'
+    && typeof node.props.style.background === 'string');
+  assert.equal(legendSwatches.length, 5, 'the legend shows five depth steps');
+  const css = loadClient().styleTags[0].textContent;
+  assert.ok(css.includes('@media (prefers-reduced-motion:reduce)'), 'the pulse respects reduced motion');
+  assert.ok(css.includes('.dts-btn[aria-disabled="true"]'), 'visual disabling follows the ARIA state, not native disabled');
+  assert.ok(source.includes("role: 'tooltip'"), 'the owned tooltip is exposed as a tooltip');
+  const updated = nodes.find((node) => node.props !== undefined && typeof node.props.className === 'string'
+    && node.props.className.split(' ').includes('dts-updated') && typeof node.props.title === 'string' && node.props.title.includes('2025'));
+  assert.ok(updated !== undefined, 'the updated-at label has a full date/time tooltip');
+});
+
+test('controller: initial mount and quiet triggers read summary and never own press feedback', async () => {
+  const initial = makeControllerHarness();
+  initial.controller.start();
+  assert.equal(initial.calls.length, 1);
+  assert.equal(initial.calls[0].method, 'summary', 'the mount read is quiet, not a forced refresh');
+  assert.deepEqual(initial.lastPress(), { busy: false, refreshing: false });
+  await initial.resolve(0, testPayload(10));
+  assert.equal(initial.controller.getState().payload.generatedAt, 10);
+
+  const h = makeControllerHarness();
+  h.controller.start({ initial: false });
+  h.controller.quietNow();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0].method, 'summary');
+  assert.deepEqual(h.lastPress(), { busy: false, refreshing: false });
+  await h.resolve(0, testPayload(11));
+  h.controller.visible();
+  assert.equal(h.calls.length, 2, 'returning to the tab reads summary');
+  assert.equal(h.calls[1].method, 'summary');
+  assert.deepEqual(h.lastPress(), { busy: false, refreshing: false });
+  await h.resolve(1, testPayload(12));
+  h.controller.click();
+  assert.equal(h.calls.length, 3);
+  assert.equal(h.calls[2].method, 'refresh', 'only an explicit click calls refresh');
+  assert.deepEqual(h.lastPress(), { busy: true, refreshing: true });
+  await h.resolve(2, testPayload(13));
+  assert.deepEqual(h.lastPress(), { busy: false, refreshing: false });
+  assert.equal(h.controller.getState().payload.generatedAt, 13);
+});
+
+test('controller: quiet triggers during a press queue once and run after release', async () => {
+  const h = makeControllerHarness();
+  h.controller.start({ initial: false });
+  h.controller.click();
+  h.controller.quietNow();
+  h.controller.quietNow();
+  h.controller.changed();
+  h.timers.advance(300);
+  assert.equal(h.calls.length, 1, 'nothing quiet may run while the press owns the chain');
+  await h.resolve(0, testPayload(10, { foregroundPending: false, foregroundScanning: false }));
+  assert.deepEqual(h.lastPress(), { busy: false, refreshing: false });
+  assert.equal(h.calls.length, 2, 'the queued quiet work runs exactly once after release');
+  assert.equal(h.calls[1].method, 'summary');
+  await h.resolve(1, testPayload(11));
+  assert.equal(h.calls.length, 2, 'and no more');
+  assert.equal(h.controller.getState().payload.generatedAt, 11);
+});
+
+test('controller: one quiet summary in flight coalesces all new triggers into one pending read', async () => {
+  const h = makeControllerHarness();
+  h.controller.start({ initial: false });
+  h.controller.quietNow();
+  h.controller.quietNow();
+  h.controller.changed();
+  h.timers.advance(275);
+  assert.equal(h.calls.length, 1, 'no second quiet request while the first is unresolved');
+  await h.resolve(0, testPayload(10));
+  assert.equal(h.calls.length, 2, 'all pending triggers become one follow-up read');
+  await h.resolve(1, testPayload(11));
+  assert.equal(h.calls.length, 2);
+  for (const call of h.calls) assert.equal(call.method, 'summary');
+});
+
+test('controller: SSE changed frames are coalesced and a click wins over a pending frame', async () => {
+  const h = makeControllerHarness();
+  h.controller.start({ initial: false });
+  h.controller.changed();
+  h.controller.changed();
+  h.controller.changed();
+  h.timers.advance(274);
+  assert.equal(h.calls.length, 0, 'the 275ms window has not closed yet');
+  h.timers.advance(1);
+  assert.equal(h.calls.length, 1, 'three frames inside the window make one read');
+  assert.equal(h.calls[0].method, 'summary');
+  await h.resolve(0, testPayload(10));
+  // A frame during an in-flight summary sets one pending read; another frame adds nothing.
+  h.controller.changed();
+  h.timers.advance(275);
+  assert.equal(h.calls.length, 2);
+  h.controller.changed();
+  h.timers.advance(275);
+  assert.equal(h.calls.length, 2);
+  await h.resolve(1, testPayload(11));
+  assert.equal(h.calls.length, 3);
+  await h.resolve(2, testPayload(12));
+  assert.equal(h.calls.length, 3);
+
+  const click = makeControllerHarness();
+  click.controller.start({ initial: false });
+  click.controller.changed();
+  click.controller.click();
+  assert.equal(click.calls.length, 1);
+  assert.equal(click.calls[0].method, 'refresh', 'the click supersedes the pending frame');
+  click.timers.advance(500);
+  assert.equal(click.calls.length, 1, 'the debounced change must not fire during/after the click as extra work');
+  await click.resolve(0, testPayload(13));
+  assert.equal(click.calls.length, 1);
+  assert.deepEqual(click.lastPress(), { busy: false, refreshing: false });
+});
+
+test('controller: a press follows its foreground chain before releasing and warming handles stale/error', async () => {
+  const h = makeControllerHarness();
+  h.controller.start({ initial: false });
+  h.controller.click();
+  await h.resolve(0, testPayload(10, { foregroundPending: true, foregroundScanning: false }));
+  assert.equal(h.lastPress().busy, true, 'a queued foreground follow-up must not release the press early');
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.controller.getState().payload.generatedAt, 10);
+  h.timers.advance(250);
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[1].method, 'summary');
+  assert.equal(h.lastPress().busy, true);
+  await h.resolve(1, testPayload(11, { foregroundPending: false, foregroundScanning: false }));
+  assert.deepEqual(h.lastPress(), { busy: false, refreshing: false });
+  assert.equal(h.controller.getState().payload.generatedAt, 11);
+
+  // Warming with no aggregate can be stale while every foreground flag is false.
+  h.controller.click();
+  await h.resolve(2, Object.assign(testPayload(12), {
+    warming: true, stale: true, error: '', foregroundPending: false, foregroundScanning: false,
+  }));
+  assert.equal(h.lastPress().busy, true, 'warming is not terminal while stale');
+  assert.equal(h.controller.getState().error, '');
+  assert.equal(h.calls.length, 3);
+  h.timers.advance(700);
+  assert.equal(h.calls.length, 4);
+  await h.resolve(3, testPayload(13));
+  assert.deepEqual(h.lastPress(), { busy: false, refreshing: false });
+  assert.equal(h.controller.getState().payload.generatedAt, 13);
+
+  // A real host error on warming is reported instead of the generic no-data message.
+  h.controller.click();
+  await h.resolve(4, Object.assign(testPayload(14), {
+    warming: true, stale: true, error: 'boom', foregroundPending: true, foregroundScanning: false,
+  }));
+  assert.deepEqual(h.lastPress(), { busy: false, refreshing: false });
+  assert.equal(h.controller.getState().error, 'HOST: boom');
+  assert.equal(h.controller.getState().payload.generatedAt, 13, 'the previous numbers stay');
+});
+
+test('controller: timeouts and failures release the press and keep the old payload', async () => {
+  const old = testPayload(5);
+  const h = makeControllerHarness({ initialPayload: old });
+  h.controller.start({ initial: false });
+  h.controller.click();
+  await h.resolve(0, { ok: false, code: 'timeout', error: 'timeout' });
+  assert.equal(h.controller.getState().payload, old, 'a timeout must not blank the panel');
+  assert.equal(h.controller.getState().error, 'TIMEOUT');
+  assert.deepEqual(h.lastPress(), { busy: false, refreshing: false });
+
+  h.controller.click();
+  await h.resolve(1, { ok: false, code: 'host', error: 'boom' });
+  assert.equal(h.controller.getState().payload, old);
+  assert.equal(h.controller.getState().error, 'HOST: boom');
+  assert.deepEqual(h.lastPress(), { busy: false, refreshing: false });
+
+  h.controller.click();
+  await h.resolve(2, { ok: false, code: 'badResponse', error: 'non-JSON' });
+  assert.equal(h.controller.getState().error, 'BAD RESPONSE');
+  assert.deepEqual(h.lastPress(), { busy: false, refreshing: false });
+
+  h.controller.click();
+  await h.resolve(3, { ok: false, code: 'unexpected' });
+  assert.equal(h.controller.getState().error, 'UNEXPECTED');
+  assert.deepEqual(h.lastPress(), { busy: false, refreshing: false });
+});
+
+test('controller: a new click takes over; an old response cannot release or paint', async () => {
+  const h = makeControllerHarness();
+  h.controller.start({ initial: false });
+  h.controller.click();
+  const firstSignal = h.calls[0].options.signal;
+  h.controller.click();
+  assert.equal(firstSignal.aborted, true, 'the superseded request is really aborted');
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[0].method, 'refresh');
+  assert.equal(h.calls[1].method, 'refresh');
+  assert.deepEqual(h.lastPress(), { busy: true, refreshing: true });
+  await h.resolve(0, testPayload(99));
+  assert.equal(h.controller.getState().payload, null, 'the superseded answer is ignored');
+  assert.deepEqual(h.lastPress(), { busy: true, refreshing: true }, 'the new press still owns the button');
+  await h.resolve(1, testPayload(100));
+  assert.equal(h.controller.getState().payload.generatedAt, 100);
+  assert.deepEqual(h.lastPress(), { busy: false, refreshing: false });
+
+  // A quiet response arriving while a press is in flight must not release the press.
+  const interleaved = makeControllerHarness();
+  interleaved.controller.start({ initial: false });
+  interleaved.controller.quietNow();
+  interleaved.controller.click();
+  await interleaved.resolve(0, testPayload(9));
+  assert.deepEqual(interleaved.lastPress(), { busy: true, refreshing: true });
+  await interleaved.resolve(1, testPayload(10));
+  assert.deepEqual(interleaved.lastPress(), { busy: false, refreshing: false });
+  assert.equal(interleaved.controller.getState().payload.generatedAt, 10);
+});
+
+test('controller: stop aborts fetches, clears follow-up timers and can restart for StrictMode', async () => {
+  const h = makeControllerHarness();
+  h.controller.start({ initial: false });
+  h.controller.click();
+  const signal = h.calls[0].options.signal;
+  assert.equal(signal.aborted, false);
+  h.controller.stop();
+  assert.equal(signal.aborted, true, 'unmount aborts the in-flight fetch');
+  assert.equal(h.controller.isAlive(), false);
+  assert.deepEqual(h.lastPress(), { busy: false, refreshing: false });
+  assert.equal(h.timers.pending(), 0, 'poll, follow-up and debounce timers are all gone');
+  const before = h.states.length;
+  await h.resolve(0, testPayload(99));
+  assert.equal(h.states.length, before, 'a late answer after stop must not publish');
+  h.controller.start({ initial: false });
+  assert.equal(h.controller.isAlive(), true);
+  h.controller.quietNow();
+  assert.equal(h.calls.length, 2);
+  await h.resolve(1, testPayload(100));
+  assert.equal(h.controller.getState().payload.generatedAt, 100, 'the restarted StrictMode mount works');
+
+  const timer = makeControllerHarness();
+  timer.controller.start({ initial: false });
+  timer.controller.click();
+  await timer.resolve(0, testPayload(1, { foregroundPending: true, foregroundScanning: false }));
+  assert.ok(timer.timers.pending() > 0, 'a follow-up is armed');
+  timer.controller.stop();
+  assert.equal(timer.timers.pending(), 0, 'stop clears the armed follow-up too');
+  assert.deepEqual(timer.lastPress(), { busy: false, refreshing: false });
+});
+
+test('controller: appliedAt guards against a late older aggregate while errors still release', async () => {
+  const h = makeControllerHarness();
+  h.controller.start({ initial: false });
+  h.controller.quietNow();
+  await h.resolve(0, testPayload(200));
+  assert.equal(h.controller.getState().payload.generatedAt, 200);
+  h.controller.click();
+  await h.resolve(1, testPayload(100));
+  assert.equal(h.controller.getState().payload.generatedAt, 200, 'an older generatedAt never overwrites newer numbers');
+  assert.deepEqual(h.lastPress(), { busy: false, refreshing: false }, 'but the press still settles');
+  // Equal generations may carry newer flags (maintenance/stale), so >= is deliberate.
+  h.controller.click();
+  await h.resolve(2, testPayload(200, { days: [{ d: '2025-03-05', b: [1, 0, 0, 0], m: [] }] }));
+  assert.equal(h.controller.getState().payload.days.length, 1);
+  assert.deepEqual(h.lastPress(), { busy: false, refreshing: false });
+});
+
+test('controller: auto polling is summary-only, switches 12s→60s on SSE open and skips hidden tabs', async () => {
+  const h = makeControllerHarness();
+  h.controller.start({ initial: false });
+  h.timers.advance(11_999);
+  assert.equal(h.calls.length, 0);
+  h.timers.advance(1);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0].method, 'summary', 'the degraded poll reads, never refreshes');
+  await h.resolve(0, testPayload(10));
+  h.controller.open();
+  assert.equal(h.controller.isStreamOpen(), true);
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[1].method, 'summary', 'SSE open is a quiet summary');
+  await h.resolve(1, testPayload(11));
+  h.timers.advance(59_999);
+  assert.equal(h.calls.length, 2, 'the healthy backstop is 60s, not 12s');
+  h.timers.advance(1);
+  assert.equal(h.calls.length, 3);
+  assert.equal(h.calls[2].method, 'summary');
+  await h.resolve(2, testPayload(12));
+  h.controller.streamError();
+  h.timers.advance(12_000);
+  assert.equal(h.calls.length, 4, 'a broken stream falls back to the 12s read');
+  assert.equal(h.calls[3].method, 'summary');
+
+  const hidden = makeControllerHarness({ visible: false });
+  hidden.controller.start({ initial: false });
+  hidden.controller.changed();
+  hidden.timers.advance(275);
+  assert.equal(hidden.calls.length, 0, 'a hidden tab ignores SSE change frames');
+  hidden.timers.advance(12_000);
+  assert.equal(hidden.calls.length, 0, 'a hidden tab does not poll');
+  hidden.setVisible(true);
+  hidden.timers.advance(12_000);
+  assert.equal(hidden.calls.length, 1);
+});
+
+test('controller: a poll heartbeat does not reset an active quiet follow-up chain', async () => {
+  const h = makeControllerHarness({ fallbackPollMs: 100, autoRefreshMs: 1000 });
+  h.controller.start({ initial: false });
+  h.controller.quietNow();
+  assert.equal(h.calls.length, 1);
+  await h.resolve(0, testPayload(1, { stale: true, scanning: true, pending: true }));
+  // The stale follow-up is queued 250ms out; poll ticks at 100ms and 200ms must leave it
+  // alone instead of replacing it with a fresh tries=0 chain.
+  h.timers.advance(100);
+  assert.equal(h.calls.length, 1, 'the 100ms poll tick does not start a parallel summary');
+  h.timers.advance(100);
+  assert.equal(h.calls.length, 1, 'nor does the 200ms tick');
+  h.timers.advance(50);
+  assert.equal(h.calls.length, 2, 'the originally scheduled follow-up still fires at its own delay');
+  assert.equal(h.calls[1].method, 'summary');
+  h.controller.stop();
+});
+
+test('controller: automatic follow-ups pause while the tab is hidden and resume on visibility', async () => {
+  const h = makeControllerHarness();
+  h.controller.start({ initial: false });
+  h.controller.quietNow();
+  await h.resolve(0, testPayload(1, { stale: true, scanning: true, pending: true }));
+  h.setVisible(false);
+  h.timers.advance(3000);
+  assert.equal(h.calls.length, 1, 'a hidden tab does not keep following up a running scan');
+  h.setVisible(true);
+  h.controller.visible();
+  assert.equal(h.calls.length, 2, 'becoming visible reads once more');
+  assert.equal(h.calls[1].method, 'summary');
+  h.controller.stop();
+});
+
+test('hostCall aborts a hung request at the per-request timeout and classifies failures', async () => {
+  const { __test } = loadClient().mod;
+  const timers = makeTimers();
+  let aborted = false;
+  let seenUrl = '';
+  const fetchImpl = (url, init) => new Promise((resolve, reject) => {
+    seenUrl = url;
+    init.signal.addEventListener('abort', () => {
+      aborted = true;
+      const error = new Error('aborted');
+      error.name = 'AbortError';
+      reject(error);
+    });
+  });
+  const pending = __test.hostCall('refresh', {}, {
+    fetchImpl,
+    timeoutMs: 50,
+    setTimeoutImpl: timers.setTimeout,
+    clearTimeoutImpl: timers.clearTimeout,
+  });
+  timers.advance(50);
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'timeout');
+  assert.equal(aborted, true, 'the timeout really aborts the fetch');
+  assert.equal(timers.pending(), 0, 'the timeout timer is cleaned up after settling');
+  assert.equal(seenUrl, __test.CHANNEL + '/refresh');
+
+  const nonJson = await __test.hostCall('summary', {}, {
+    fetchImpl: () => Promise.resolve({ status: 200, json: () => Promise.reject(new SyntaxError('bad')) }),
+  });
+  assert.equal(nonJson.ok, false);
+  assert.equal(nonJson.code, 'badResponse');
+
+  const hostFailure = await __test.hostCall('summary', {}, {
+    fetchImpl: () => Promise.resolve({
+      status: 200,
+      json: () => Promise.resolve({ ok: false, error: { code: 'token-stats/internal', message: 'boom' } }),
+    }),
+  });
+  assert.equal(hostFailure.code, 'host');
+  assert.equal(hostFailure.error, 'boom');
+
+  const offline = await __test.hostCall('summary', {}, {
+    fetchImpl: () => Promise.reject(new Error('offline')),
+  });
+  assert.equal(offline.code, 'network');
+  assert.equal(offline.error, 'offline');
+});
+
+test('a locale switch invalidates memoized labels', () => {
+  // t keeps the same function identity across a language switch, so the memoized
+  // derivations must also depend on the locale version; otherwise month names,
+  // weekdays, granularity and the efficiency rows stay in the old language.
+  assert.ok(source.includes('const [localeTick, setTick] = React.useState(0);'), 'the panel keeps a locale version');
+  assert.ok(source.includes('locale: localeTick'), 'charts and the efficiency card receive it');
+  assert.ok(source.includes('locale: props.locale'), 'memoized wrappers pass it to their memoized plots');
+  assert.ok(source.includes('}, [startInput, todayKey, weeks, model, metric, t, locale]);'), 'the heat grid recalculates month names');
+  assert.ok(source.includes('}, [model, total, todayKey, includesToday, t, locale]);'), 'efficiency notices recalc');
+  assert.ok(source.includes('}), [shown, model, metric, t, locale]);'), 'efficiency rows recalc');
+  assert.ok(source.includes("}[d.granularity];"), 'the granularity label is localized at render time, not cached in derived');
+  assert.ok(!source.includes('d.granularityLabel'), 'no memoized localized granularity field remains');
 });

@@ -22,6 +22,7 @@ import {
   readCachedUsage,
   lifecycleIdentity,
   createEventHub,
+  defaultCachePath,
   toCount,
   OTHER_MODEL_KEY,
   UNKNOWN_MODEL_KEY,
@@ -830,8 +831,11 @@ test('a session parked on its platform total is re-visited, and its total is rig
   assert.deepEqual(parkedTotal, [1010, 202, 5030, 0], 'a parked total is the platform total');
 
   // The parked session must be revisited, not treated as though its split were done.
-  const second = await settled(handlers, { force: true });
-  assert.equal(second.scope.read, 1, 'the parked session is read on the next scan');
+  // That re-derivation is background maintenance now; the test waits for the round
+  // that actually reads it rather than expecting the next foreground press to pay.
+  const second = await waitForAggregate(handlers, (value) => value.scope.deferred === 0
+    && value.scope.read === 1 && value.models.every((entry) => entry.key === 'prov/m'));
+  assert.equal(second.scope.read, 1, 'the parked session is read by the maintenance round');
   assert.equal(second.scope.deferred, 0, 'and nothing is parked any more');
   assert.equal(second.scope.reused, 1, 'while the placed one carries over');
   assert.deepEqual(totalOfWireDays(second.days), parkedTotal, 'the total is exact throughout');
@@ -909,16 +913,17 @@ test('a second deferral keeps the tokens recorded since the last placement', asy
   };
 
   const second = await settled(handlers, { force: true });
-  assert.equal(second.scope.deferred, 1, 'the budget only reaches the first session');
+  assert.equal(second.scope.deferred, 2, 'both changed closed logs are background work');
   const expected = [3010, 902, 9030, 0];
   assert.deepEqual(totalOfWireDays(second.days), expected, 'the deferred session still contributes its current platform total');
 
-  // The next scan has the budget again: it must replace the parked delta with the real
-  // split without double counting what was already placed.
-  query.readSession = fastRead;
-  const third = await settled(handlers, { force: true });
+  // Maintenance re-derives both parked deltas, one decode at a time under the explicit
+  // 30ms budget, replacing the placeholders without double counting.
+  const third = await waitForAggregate(handlers, (value) => value.scope.deferred === 0
+    && value.models.every((entry) => entry.key === 'prov/m'));
   assert.equal(third.scope.deferred, 0);
   assert.deepEqual(totalOfWireDays(third.days), expected, 'the total stays exact across the recovery');
+  query.readSession = fastRead;
 });
 
 test('the durable rollup is keyed on the log, not on the file that holds it', async () => {
@@ -965,7 +970,7 @@ test('the durable rollup is keyed on the log, not on the file that holds it', as
  * folding its 18151 events costs 10ms. A time budget therefore cannot bound a scan —
  * it is checked *before* a decode — so the count is capped directly.
  */
-test('a scan pays for at most its decode budget, and the rest wait for the next one', async () => {
+test('a scan pays for at most its decode budget, and the rest are derived by maintenance', async () => {
   const sessions = [1, 2, 3, 4].map((n) => ({
     header: { id: 's' + n, isSeeded: false },
     inheritedEventCount: 0,
@@ -986,11 +991,14 @@ test('a scan pays for at most its decode budget, and the rest wait for the next 
   assert.equal(first.scope.pending, 3, 'the rest wait for the next scan');
   assert.equal(opens, 1);
 
-  // Each following scan picks up one more, and the deferred count drains.
+  // A later foreground press does not wait for the backlog; the maintenance rounds
+  // derive it with the wider catch-up allowance.
   const second = await settled(handlers, { force: true });
-  assert.equal(second.scope.read, 1);
-  assert.equal(second.scope.reused, 1, 'the one already folded is carried over');
-  assert.equal(second.scope.pending, 2);
+  assert.equal(second.scope.read, 0, 'the click does not wait behind closed-log decodes');
+  assert.equal(second.scope.pending, 3, 'all three remain pending until maintenance resolves them');
+  const final = await waitForAggregate(handlers, (value) => value.scope.deferred === 0 && value.scope.pending === 0);
+  assert.equal(final.scope.pending, 0, 'maintenance resolves the remaining backlog');
+  assert.equal(opens, 4, 'every session is decoded exactly once');
 });
 
 /**
@@ -1720,7 +1728,7 @@ test('usage recorded for an archived session is recovered from the store', async
   assert.deepEqual(totalOfWireDays(second.days), [710, 72, 35030, 0], 'a later scan does not double count it');
 });
 
-test('a flush-named hidden session is reconciled by point stat without another full listing', async () => {
+test('a flush-named hidden session is recovered from the scan listing without per-id stat', async () => {
   const visible = { header: { id: 'visible', isSeeded: false, version: 4, createdAt: 1789000000000 }, inheritedEventCount: 0, events: sessionEvents('m', usage(10, 2, 30, 0), 1789000000000) };
   const archived = { header: { id: 'archived', isSeeded: false, version: 4, createdAt: 1788000000000 } };
   const totals = {
@@ -1731,10 +1739,16 @@ test('a flush-named hidden session is reconciled by point stat without another f
     getProjectionsFromCache: (header) => ({ asOfSeq: 40, values: { tokenUsage: totals[header.id] }, meta: {} }),
   };
   let lists = 0;
+  let archivedPresent = false;
   const stats = [];
   const persistence = {
     persistenceId: '["jsonl","C:/store"]',
-    list: async () => { lists += 1; return [{ header: visible.header }]; },
+    list: async () => {
+      lists += 1;
+      return archivedPresent
+        ? [{ header: visible.header, revision: 'rev-visible' }, { header: archived.header, revision: 'rev-archived' }]
+        : [{ header: visible.header, revision: 'rev-visible' }];
+    },
     stat: async (id) => {
       stats.push(id);
       if (id === archived.header.id) return { header: archived.header };
@@ -1749,11 +1763,11 @@ test('a flush-named hidden session is reconciled by point stat without another f
   const first = await settled(handlers);
   assert.equal(first.scope.archived, 0);
   assert.equal(lists, 1);
-  const statsBefore = stats.length;
+  archivedPresent = true;
   assert.equal(handlers.noteDurableChange(['archived']), true, 'the flush notification schedules a scan');
   const second = await settled(handlers, { force: true });
-  assert.equal(lists, 1, 'the periodic full listing is not repeated');
-  assert.ok(stats.slice(statsBefore).includes('archived'), 'only the named hidden session is point-checked');
+  assert.equal(lists, 2, 'each scan lists the store once; that listing also answers the flush-named id');
+  assert.deepEqual(stats, [], 'no per-id stat is needed while the scan already holds the full store listing');
   assert.equal(second.scope.archived, 1, 'its archived usage is recovered from the platform cache');
   assert.deepEqual(totalOfWireDays(second.days), [710, 72, 35030, 0]);
   handlers.stop();
@@ -1825,7 +1839,7 @@ test('an archived legacy entry is re-derived under the current fold without losi
     assert.equal(opens, 1, 'the archived log is opened once');
     assert.equal(reads, 1);
     assert.equal(foreground.scope.archived, 1, 'the cached total is recovered during the foreground scan');
-    assert.ok(published.some((value) => value.scope.archivedRead === 1), 'the archived split is derived from its own log');
+    assert.equal(first.scope.archivedRead, 1, 'the archived split is derived from its own log');
     assert.equal(first.scope.archivedPending, 0);
     assert.equal(first.scope.pending, 0);
     assert.deepEqual(totalOfWireDays(first.days), [7, 2, 3, 1]);
@@ -1980,7 +1994,7 @@ test('a foreground press completes while a legacy listed session waits for backg
       sessions: {
         legacy: {
           marker: '4:3',
-          days: { [DAY]: { 'prov/m': [1, 1, 0, 0] } },
+          days: { [DAY]: { 'prov/m': [4, 2, 0, 0] } },
           stats: { [DAY]: { turns: 1, steps: 1, toolMs: 0, llmMs: 0, open: 0 } },
           cachedBuckets: [4, 2, 0, 0],
           cachedSeq: 7,
@@ -2073,7 +2087,7 @@ test('an explicit refresh during a maintenance rest cancels the rest and resumes
   handlers.stop();
 });
 
-test('a starved scan still guarantees one decode when its wall budget is already exhausted', async () => {
+test('a starved scan still guarantees one decode and hands the rest to maintenance', async () => {
   const session = (id, time) => ({ header: { id, isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), time) });
   const query = stubQuery([session('first', 1789000000000), session('second', 1789000001000)]);
   const handlers = createHandlers({ get: () => undefined }, {
@@ -2082,8 +2096,10 @@ test('a starved scan still guarantees one decode when its wall budget is already
   const answer = await settled(handlers);
   assert.deepEqual(query.reads, ['first'], 'one real decode happens even though every clock check is over budget');
   assert.equal(answer.scope.read, 1, 'the round is not a zero-read busy loop');
-  assert.equal(answer.scope.foregroundPending, 1, 'the remaining second session is still pending');
-  assert.equal(answer.foregroundPending, true);
+  assert.equal(answer.scope.foregroundPending, 0, 'the foreground pass is complete');
+  assert.equal(answer.scope.maintenancePending, 1, 'the remaining second session is background work');
+  assert.equal(answer.foregroundPending, false);
+  assert.equal(answer.maintenancePending, true);
   handlers.stop();
 });
 
@@ -2188,6 +2204,26 @@ async function flushed(cachePath, id) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   throw new Error('the rollup was never written for ' + id);
+}
+
+/**
+ * Wait until the rollup on disk satisfies a predicate; returns the parsed document.
+ * Unlike `flushed`, this can observe fields that change on a later save.
+ */
+async function waitForRollup(cachePath, predicate, timeoutMs = 4000) {
+  const { readFile } = await import('node:fs/promises');
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    try {
+      last = JSON.parse(await readFile(cachePath, 'utf8'));
+      if (predicate(last)) return last;
+    } catch (e) {
+      // Not written yet.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  throw new Error('the rollup did not reach the expected state: ' + JSON.stringify(last));
 }
 
 /**
@@ -2335,6 +2371,16 @@ function totalOfWireDays(days) {
   const total = [0, 0, 0, 0];
   for (const day of days) {
     for (let i = 0; i < 4; i += 1) total[i] += day.b[i];
+  }
+  return total;
+}
+
+/** Sum the efficiency counters carried by wire day rows. */
+function totalStatsOfWireDays(days) {
+  const total = { turns: 0, steps: 0, toolMs: 0, llmMs: 0, open: 0 };
+  for (const day of days) {
+    if (day.s === undefined) continue;
+    for (const key of Object.keys(total)) total[key] += day.s[key] ?? 0;
   }
   return total;
 }
@@ -2678,9 +2724,12 @@ test('a partial fold catch-up does not promote untouched legacy entries on the n
       splitBudgetMs: 60_000,
     });
     await settled(second, { force: true });
+    // The foreground press no longer reads closed backlog; the maintenance round does.
+    await waitForAggregate(second, (value) => value.scope.deferred === 0 && value.scope.pending === 0);
+    const done = await waitForRollup(cachePath, (parsed) => parsed.sessions.s1 !== undefined
+      && parsed.sessions.s1.fold === 2 && parsed.sessions.s2 !== undefined && parsed.sessions.s2.fold === 2);
     second.stop();
     assert.deepEqual(secondQuery.reads, [legacyId], 'the untouched legacy entry is re-derived on the next load');
-    const done = JSON.parse(await readFile(cachePath, 'utf8'));
     assert.equal(done.sessions.s1.fold, 2);
     assert.equal(done.sessions.s2.fold, 2, 'after another round both entries are current');
   } finally {
@@ -3079,6 +3128,7 @@ test('a deleted session is merged after the grace period, and a restored one is 
     assert.equal(original.scope.retired, 0);
     const originalDays = original.days;
     const originalModels = original.models;
+    const originalStats = totalStatsOfWireDays(original.days);
     assert.deepEqual(totalOfWireDays(originalDays), [110, 52, 7, 3]);
 
     // Deleted: gone from the listing and from the store. The first scan only starts the
@@ -3119,10 +3169,14 @@ test('a deleted session is merged after the grace period, and a restored one is 
     // Restored from a backup: listed again. Its old total leaves the aggregate before
     // the fresh read, so it is counted once — not zero times, not twice.
     sessions.push(gone); store = [kept.header, gone.header];
-    const restored = await scan(merged);
-    assert.equal(restored.scope.retired, 0, 'no longer deleted');
+    const restoredPress = await scan(merged);
+    assert.deepEqual(restoredPress.days, originalDays, 'the tombstone keeps the history while the restored log waits to be read');
+    const restored = await waitForAggregate(handlers, (value) => value.scope.retired === 0
+      && value.scope.maintenancePending === 0);
+    assert.equal(restored.scope.retired, 0, 'no longer deleted once the restored row is re-read');
     assert.deepEqual(restored.days, originalDays, 'restoring a deleted session does not double-count it');
     assert.deepEqual(restored.models, originalModels);
+    assert.deepEqual(totalStatsOfWireDays(restored.days), originalStats, 'and efficiency counters are not duplicated by the restore');
     const afterRestore = await readRollup((parsed) => parsed.deleted !== undefined && parsed.deleted.tombs.gone === undefined && parsed.sessions.gone !== undefined);
     assert.deepEqual(afterRestore.deleted.tombs, {}, 'the tombstone is dropped');
     assert.deepEqual(afterRestore.deleted.days, {}, 'and nothing remains in the aggregate');
@@ -3224,10 +3278,10 @@ test('a deferral never freezes an empty pre-usage fold onto a later platform tot
     { type: 'turn/start', time: T, data: { turn: 1 } },
     { type: 'step/start', time: T, data: { step: 1 } },
   ];
-  const sub = { header: { id: 'sub', isSeeded: false, version: 4, createdAt: T }, live: true, inheritedEventCount: 0, events: early };
+  const sub = { header: { id: 'sub', isSeeded: false, version: 4, createdAt: T }, inheritedEventCount: 0, events: early };
   const slow = { header: { id: 'slow', isSeeded: false, version: 4, createdAt: T }, inheritedEventCount: 0, events: sessionEvents('m', usage(10, 2, 0, 0), T) };
   const sessions = [sub];
-  const query = incrementalQuery(sessions);
+  const query = stubQuery(sessions);
   const totals = {
     sub: { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
     slow: { uncachedInputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0 },
@@ -3240,34 +3294,839 @@ test('a deferral never freezes an empty pre-usage fold onto a later platform tot
       meta: {},
     }),
   };
-  // One decode per scan: enough for the first scan (the live session is observed, not
-  // decoded) but the new cold session uses it up before the subagent is reached.
+  // One decode per scan. The first scan folds the session before its first usage
+  // sample, so it is placed with an empty day table and a zero platform total.
   const handlers = createHandlers(
     { get: () => undefined },
     { sessionQuery: query, sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000, maxDecodesPerScan: 1 },
   );
   const first = await settled(handlers);
-  assert.equal(first.scope.read, 1, 'the live subagent is read on the first scan, before it has billed anything');
+  assert.equal(first.scope.read, 1, 'the session is read on the first scan, before it has billed anything');
   assert.equal(first.scope.deferred, 0);
   assert.deepEqual(totalOfWireDays(first.days), [0, 0, 0, 0], 'no usage yet');
 
-  // The subagent starts billing and a new cold session shows up in the same round. The
-  // cold session sorts first and its single decode uses up this scan's budget, so the
-  // subagent — whose split is now stale — is deferred to a later round.
+  // It starts billing while a new session shows up. The new session is eager (its days
+  // must not be lost), while the existing session becomes background backlog: the
+  // foreground pass parks it and its decode is not paid on the request.
   sub.events = sessionEvents('m', usage(100, 20, 1000, 0), T);
   sessions.push(slow);
   totals.sub = { uncachedInputTokens: 100, outputTokens: 20, cacheReadTokens: 1000, cacheWriteTokens: 0 };
   seqOf.sub = 11;
   const second = await settled(handlers, { force: true });
-  assert.equal(second.scope.deferred, 1, 'the budget defers the subagent');
+  assert.equal(second.scope.deferred, 1, 'the existing session waits for a background round');
   assert.deepEqual(totalOfWireDays(second.days), [110, 22, 1000, 0], 'its deferred total is still the platform total, not zero');
   assert.ok(second.models.some((entry) => entry.key === UNKNOWN_MODEL_KEY), 'and it is parked as a placeholder, not claimed as placed');
 
-  // The next round has budget again: the placeholder is replaced by the real split.
-  const third = await settled(handlers, { force: true });
+  // Maintenance rounds re-derive the placeholders; the empty pre-usage fold is replaced
+  // by the real split instead of being frozen at zero.
+  const third = await waitForAggregate(handlers, (value) => value.scope.deferred === 0
+    && !value.models.some((entry) => entry.key === UNKNOWN_MODEL_KEY), 5000);
   assert.equal(third.scope.deferred, 0);
   assert.ok(third.scope.read >= 1, 'the subagent is read once the budget allows');
   assert.deepEqual(totalOfWireDays(third.days), [110, 22, 1000, 0], 'the total is exact throughout');
   assert.ok(!third.models.some((entry) => entry.key === UNKNOWN_MODEL_KEY), 'and the split is attributed to its model');
   assert.deepEqual(third.models.find((entry) => entry.key === 'prov/m').buckets, [110, 22, 1000, 0]);
+});
+
+test('a reconciled fold keeps every bucket exact and non-negative', () => {
+  const T = 1789000000000;
+  const dayStep = 24 * 60 * 60 * 1000;
+  const dayKey = (ms) => 'd' + String(Math.round((ms - T) / dayStep));
+  const events = [
+    { type: 'turn/start', time: T, data: { turn: 1 } },
+    { type: 'step/start', time: T, data: { step: 1 } },
+    assistant(T, 1, 1, 'prov', 'a', usage(1, 0, 0, 0)),
+    { type: 'turn/start', time: T + dayStep, data: { turn: 2 } },
+    { type: 'step/start', time: T + dayStep, data: { step: 1 } },
+    assistant(T + dayStep, 2, 1, 'prov', 'b', usage(1, 0, 0, 0)),
+    { type: 'turn/start', time: T + 2 * dayStep, data: { turn: 3 } },
+    { type: 'step/start', time: T + 2 * dayStep, data: { step: 1 } },
+    assistant(T + 2 * dayStep, 3, 1, 'prov', 'c', usage(0, 100, 0, 0)),
+  ];
+  const folded = foldSession(events, { dayKey, total: { buckets: [1, 100, 0, 0], seq: 1 } });
+  assert.deepEqual(totalOfDays(folded.days), [1, 100, 0, 0], 'the four sums match the platform total exactly');
+  for (const day of Object.keys(folded.days)) {
+    for (const model of Object.keys(folded.days[day])) {
+      for (const value of folded.days[day][model]) {
+        assert.ok(Number.isSafeInteger(value) && value >= 0, 'every reconciled cell stays a non-negative integer');
+      }
+    }
+  }
+});
+
+test('a deferred changed session is parked on the new platform total and never carried as a stale split', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  const T = 1789000000000;
+  try {
+    const sessions = [
+      { header: { id: 'big', isSeeded: false, version: 4, createdAt: T }, inheritedEventCount: 0, events: sessionEvents('m', usage(1000, 200, 5000, 0), T) },
+      { header: { id: 'small', isSeeded: false, version: 4, createdAt: T }, inheritedEventCount: 0, events: sessionEvents('m', usage(10, 2, 30, 0), T) },
+    ];
+    const query = stubQuery(sessions);
+    const totals = {
+      big: { uncachedInputTokens: 1000, outputTokens: 200, cacheReadTokens: 5000, cacheWriteTokens: 0 },
+      small: { uncachedInputTokens: 10, outputTokens: 2, cacheReadTokens: 30, cacheWriteTokens: 0 },
+    };
+    const seqOf = { big: 10, small: 10 };
+    const projections = {
+      getProjectionsFromCache: (header) => ({
+        asOfSeq: seqOf[header.id],
+        values: { tokenUsage: totals[header.id] },
+        meta: {},
+      }),
+    };
+    const options = {
+      sessionQuery: query, sessionProjections: projections, cachePath,
+      aggregateTtlMs: 60_000, maxDecodesPerScan: 2, maintenanceDelayMs: 60_000,
+    };
+    const first = createHandlers({ get: () => undefined }, options);
+    const initial = await settled(first);
+    assert.deepEqual(totalOfWireDays(initial.days), [1010, 202, 5030, 0], 'both sessions start out attributed');
+    await waitForRollup(cachePath, (parsed) => parsed.sessions.big !== undefined && parsed.sessions.small !== undefined);
+    first.stop();
+
+    // The platform replaces 500 uncached input with 500 cache read in the same slot.
+    totals.big = { uncachedInputTokens: 500, outputTokens: 200, cacheReadTokens: 5500, cacheWriteTokens: 0 };
+    seqOf.big = 11;
+    const second = createHandlers({ get: () => undefined }, options);
+    const parked = await settled(second, { force: true });
+    assert.deepEqual(totalOfWireDays(parked.days), [510, 202, 5530, 0], 'the displayed total is the new platform total, not the stale 1000-input placement');
+    assert.ok(parked.models.some((entry) => entry.key === UNKNOWN_MODEL_KEY), 'the shrunk placement is parked, not claimed as a stale split');
+    assert.equal(parked.foregroundPending, false);
+    assert.equal(parked.maintenancePending, true);
+    assert.equal(parked.scope.reused, 1, 'the unchanged session still carries over');
+    const saved = await waitForRollup(cachePath, (parsed) => parsed.sessions.big !== undefined && parsed.sessions.big.cachedSeq === 11);
+    assert.equal(saved.sessions.big.placed, false, 'the parked entry is never stamped as placed');
+    assert.deepEqual(saved.sessions.big.cachedBuckets, [500, 200, 5500, 0]);
+    second.stop();
+
+    // A fresh handler reading that rollup must not trust the parked row either.
+    const third = createHandlers({ get: () => undefined }, options);
+    const afterRestart = await settled(third, { force: true });
+    assert.deepEqual(totalOfWireDays(afterRestart.days), [510, 202, 5530, 0], 'the corrected total survives a restart');
+    assert.deepEqual(afterRestart.scope.failedSessions, []);
+    third.stop();
+
+    // With maintenance enabled the log is re-read and the placeholder becomes a real split.
+    const fast = createHandlers({ get: () => undefined }, { ...options, maintenanceDelayMs: 1 });
+    await settled(fast, { force: true });
+    const final = await waitForAggregate(fast, (value) => value.scope.deferred === 0
+      && !value.models.some((entry) => entry.key === UNKNOWN_MODEL_KEY));
+    assert.deepEqual(totalOfWireDays(final.days), [510, 202, 5530, 0], 're-derivation keeps the platform total exact');
+    assert.deepEqual(final.models.map((entry) => entry.key), ['prov/m']);
+    fast.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+test('a failing live observation does not abort the scan or leak its lease', async () => {
+  const T = 1789000000000;
+  const bad = { header: { id: 'bad', isSeeded: false }, live: true, inheritedEventCount: 0, events: sessionEvents('badmodel', usage(9, 3, 0, 0), T) };
+  const good = { header: { id: 'good', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('goodmodel', usage(4, 2, 0, 0), T) };
+  const query = incrementalQuery([bad, good]);
+  const originalObserve = query.observeSession;
+  let failLive = true;
+  query.observeSession = async (id, options) => {
+    const observation = await originalObserve(id, options);
+    if (id === 'bad') {
+      const originalRead = observation.data.readEvents;
+      observation.data.readEvents = async (from, to) => {
+        if (failLive) throw new Error('observation expired while reading');
+        return originalRead(from, to);
+      };
+    }
+    return observation;
+  };
+  const handlers = createHandlers({ get: () => undefined }, { sessionQuery: query, cachePath: null, aggregateTtlMs: 60_000 });
+  const first = await settled(handlers);
+  assert.deepEqual(first.scope.failedSessions.map((entry) => entry.id), ['bad'], 'only the failing live session is reported');
+  assert.equal(first.scope.failed, 1);
+  assert.deepEqual(first.models.map((entry) => entry.key), ['prov/goodmodel'], 'the healthy session still publishes');
+  assert.equal(query.counts.released, query.counts.observations, 'every observation lease is released even on failure');
+
+  failLive = false;
+  const second = await settled(handlers, { force: true });
+  assert.equal(second.scope.failed, 0, 'the next scan retries the live session cleanly');
+  const buckets = new Map(second.models.map((entry) => [entry.key, entry.buckets]));
+  assert.deepEqual(buckets.get('prov/badmodel'), [9, 3, 0, 0]);
+  assert.deepEqual(buckets.get('prov/goodmodel'), [4, 2, 0, 0]);
+  assert.equal(query.counts.released, query.counts.observations);
+  handlers.stop();
+});
+
+test('a metadata failure with a platform total parks the session and retries instead of pinning it', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  const T = 1789000000000;
+  const session = { header: { id: 'x', isSeeded: false, version: 4, createdAt: T }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), T) };
+  const query = stubQuery([session]);
+  const listEvents = query.listEvents;
+  let broken = true;
+  query.listEvents = async (id) => {
+    if (broken) throw new Error('metadata temporarily unavailable');
+    return listEvents(id);
+  };
+  const totals = { uncachedInputTokens: 4, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  const projections = { getProjectionsFromCache: () => ({ asOfSeq: 7, values: { tokenUsage: totals }, meta: {} }) };
+  try {
+    const first = createHandlers({ get: () => undefined }, {
+      sessionQuery: query, sessionProjections: projections, cachePath,
+      aggregateTtlMs: 60_000, maintenanceDelayMs: 60_000,
+    });
+    const parked = await settled(first);
+    assert.deepEqual(totalOfWireDays(parked.days), [4, 2, 0, 0], 'the platform total is shown while metadata is unavailable');
+    assert.ok(parked.models.some((entry) => entry.key === UNKNOWN_MODEL_KEY));
+    assert.equal(parked.scope.read, 0, 'a metadata failure is not reported as a log read');
+    assert.equal(parked.scope.failed, 0, 'a session the platform can account for is not a failure');
+    const saved = await waitForRollup(cachePath, (parsed) => parsed.sessions.x !== undefined && parsed.sessions.x.placed === false);
+    assert.equal(saved.sessions.x.placed, false, 'the entry is parked, not marked complete');
+    first.stop();
+
+    broken = false;
+    const second = createHandlers({ get: () => undefined }, {
+      sessionQuery: query, sessionProjections: projections, cachePath,
+      aggregateTtlMs: 60_000, maintenanceDelayMs: 1,
+    });
+    await settled(second, { force: true });
+    const final = await waitForAggregate(second, (value) => value.scope.deferred === 0
+      && !value.models.some((entry) => entry.key === UNKNOWN_MODEL_KEY));
+    assert.deepEqual(totalOfWireDays(final.days), [4, 2, 0, 0]);
+    assert.equal(final.models[0].key, 'prov/m');
+    assert.equal(query.reads.length, 1, 'the retry reads the log once');
+    second.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+test('a rollup with malformed inner tables is repaired instead of crashing every scan', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  const T = 1789000000000;
+  try {
+    await writeFile(cachePath, JSON.stringify({
+      version: 5,
+      savedAt: Date.now(),
+      sessions: {
+        x: { marker: 'old', days: { [DAY]: null }, stats: { [DAY]: { turns: 1 } }, placed: true },
+        y: { marker: 'old', days: { [DAY]: { 'prov/m': [1, 2, 3] } }, placed: true },
+      },
+      deleted: { days: { [DAY]: null }, stats: { [DAY]: null }, tombs: {} },
+      aggregate: null,
+    }), 'utf8');
+    const sessions = [
+      { header: { id: 'x', isSeeded: false, version: 4, createdAt: T }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), T) },
+      { header: { id: 'y', isSeeded: false, version: 4, createdAt: T }, inheritedEventCount: 0, events: sessionEvents('m', usage(1, 1, 0, 0), T) },
+    ];
+    const query = stubQuery(sessions);
+    const handlers = createHandlers({ get: () => undefined }, {
+      sessionQuery: query, cachePath, aggregateTtlMs: 60_000, maxDecodesPerScan: 2,
+    });
+    const payload = await settled(handlers, { force: true });
+    assert.equal(payload.error, '');
+    assert.equal(payload.scope.failed, 0);
+    assert.deepEqual(payload.models.find((entry) => entry.key === 'prov/m').buckets, [5, 3, 0, 0]);
+    assert.deepEqual([...query.reads].sort(), ['x', 'y'], 'damaged rows are dropped and re-read, never trusted');
+    handlers.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+test('store-listing revisions replace per-session stat calls for unchanged closed logs', async () => {
+  const T = 1789000000000;
+  const session = { header: { id: 's1', isSeeded: false, version: 4, createdAt: T }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), T) };
+  let revision = 'r1';
+  const stats = [];
+  const persistence = {
+    persistenceId: '["jsonl","C:/store"]',
+    list: async () => [{ header: session.header, revision, eventCount: 4, sizeBytes: 100 }],
+    stat: async (id) => {
+      stats.push(id);
+      return { header: session.header, revision, eventCount: 4, sizeBytes: 100 };
+    },
+  };
+  const query = stubQuery([session]);
+  const handlers = createHandlers({ get: () => undefined }, {
+    sessionQuery: query, sessionPersistence: persistence, cachePath: null,
+    aggregateTtlMs: 60_000, maintenanceDelayMs: 1,
+  });
+  const first = await settled(handlers);
+  assert.deepEqual(first.models[0].buckets, [4, 2, 0, 0]);
+  const second = await settled(handlers, { force: true });
+  assert.equal(second.scope.reused, 1, 'the unchanged revision carries the split without touching the log');
+  assert.deepEqual(query.reads, ['s1']);
+  assert.deepEqual(stats, [], 'no per-session stat was needed to prove the log unchanged');
+
+  revision = 'r2';
+  await settled(handlers, { force: true });
+  const final = await waitForAggregate(handlers, (value) => query.reads.length === 2 && value.scope.deferred === 0, 4000);
+  assert.deepEqual(query.reads, ['s1', 's1'], 'a moved revision is re-read by maintenance');
+  assert.deepEqual(stats, [], 'the revision still comes from the listing, not from stat');
+  assert.deepEqual(final.models[0].buckets, [4, 2, 0, 0]);
+  handlers.stop();
+});
+
+test('the default rollup path lives under the DSH data directory and is per store', () => {
+  const a = defaultCachePath('["jsonl","C:/store-a"]');
+  const b = defaultCachePath('["jsonl","C:/store-b"]');
+  assert.notEqual(a, b, 'two stores do not share one file');
+  assert.ok(a.includes(join('data', 'dsh-token-stats')), 'the file lives under DSH data, not OS temp');
+  assert.ok(a.endsWith('.json'));
+  assert.ok(!a.endsWith(join('dsh-token-stats', 'rollup-v1.json')));
+});
+
+test('two handlers sharing one store file merge their rows instead of overwriting each other', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  const T = 1789000000000;
+  const makeHandler = (id) => {
+    const session = { header: { id, isSeeded: false, version: 4, createdAt: T }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), T) };
+    const persistence = {
+      persistenceId: '["jsonl","C:/shared-store"]',
+      list: async () => [{ header: session.header, revision: 'r-' + id, eventCount: 4, sizeBytes: 100 }],
+    };
+    return createHandlers({ get: () => undefined }, {
+      sessionQuery: stubQuery([session]), sessionPersistence: persistence, cachePath,
+      aggregateTtlMs: 60_000, maxDecodesPerScan: 2, maintenanceDelayMs: 1,
+    });
+  };
+  try {
+    const first = makeHandler('a1');
+    const second = makeHandler('b1');
+    await Promise.all([settled(first), settled(second)]);
+    const file = await waitForRollup(cachePath, (parsed) => parsed.sessions.a1 !== undefined && parsed.sessions.b1 !== undefined);
+    assert.deepEqual(Object.keys(file.sessions).sort(), ['a1', 'b1'], 'neither writer loses the other process\'s session');
+    assert.equal(file.store, '["jsonl","C:/shared-store"]');
+    first.stop();
+    second.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+test('a store-only seeded session with no platform total is folded from its own log', async () => {
+  const T = 1789000000000;
+  const keep = { header: { id: 'keep', isSeeded: false, version: 4, createdAt: T }, inheritedEventCount: 0, events: sessionEvents('keep', usage(10, 2, 0, 0), T) };
+  const fork = { header: { id: 'fork', isSeeded: true, version: 4, createdAt: T }, inheritedEventCount: 0, events: sessionEvents('fork', usage(30, 7, 0, 0), T) };
+  const sessions = [keep, fork];
+  const query = stubQuery(sessions);
+  const listAll = query.listSessions;
+  query.listSessions = async () => (await listAll()).filter((record) => record.header.id !== 'fork');
+  const store = [keep.header, fork.header];
+  const persistence = {
+    persistenceId: '["jsonl","C:/store"]',
+    list: async () => store.map((header) => ({ header, revision: 'rev-' + header.id, eventCount: 4, sizeBytes: 100 })),
+  };
+  const handlers = createHandlers({ get: () => undefined }, {
+    sessionQuery: query, sessionPersistence: persistence, sessionProjections: {},
+    cachePath: null, aggregateTtlMs: 60_000, maintenanceDelayMs: 1, maxDecodesPerScan: 2,
+  });
+  await settled(handlers);
+  const final = await waitForAggregate(handlers, (value) => value.models.some((entry) => entry.key === 'prov/fork')
+    && value.scope.pending === 0, 4000);
+  const buckets = new Map(final.models.map((entry) => [entry.key, entry.buckets]));
+  assert.deepEqual(buckets.get('prov/keep'), [10, 2, 0, 0]);
+  assert.deepEqual(buckets.get('prov/fork'), [30, 7, 0, 0], 'the seeded session\'s own usage is counted, not skipped forever');
+  assert.equal(final.scope.archivedRead, 1);
+  handlers.stop();
+});
+
+test('restoring a tombstoned store-only seeded session keeps its history until its own log is read', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  const T = 1789000000000;
+  try {
+    const keep = { header: { id: 'keep', isSeeded: false, version: 4, createdAt: T }, inheritedEventCount: 0, events: sessionEvents('keep', usage(10, 2, 0, 0), T) };
+    const fork = { header: { id: 'fork', isSeeded: true, version: 4, createdAt: T }, inheritedEventCount: 0, events: sessionEvents('fork', usage(30, 7, 0, 0), T) };
+    const sessions = [keep, fork];
+    let forkListed = true;
+    let storeHasFork = true;
+    const query = stubQuery(sessions);
+    const rawList = query.listSessions;
+    query.listSessions = async () => (await rawList()).filter((record) => forkListed || record.header.id !== 'fork');
+    const persistence = {
+      persistenceId: '["jsonl","C:/store"]',
+      list: async () => sessions
+        .filter((session) => session.header.id !== 'fork' || storeHasFork)
+        .map((session) => ({ header: session.header, revision: 'rev-' + session.header.id, eventCount: session.events.length, sizeBytes: 100 })),
+    };
+    const baseOptions = {
+      sessionQuery: query, sessionPersistence: persistence, sessionProjections: {}, cachePath,
+      aggregateTtlMs: 60_000, deletedGraceMs: 40, maxDecodesPerScan: 2, backfillIntervalMs: 0,
+    };
+    const builder = createHandlers({ get: () => undefined }, { ...baseOptions, maintenanceDelayMs: 1 });
+    const initial = await settled(builder);
+    assert.deepEqual(totalOfWireDays(initial.days), [40, 9, 0, 0]);
+    // Let the initial scan settle fully before flipping the store flags. Waiting for
+    // the written rollup (rather than a fixed sleep) keeps this deterministic when the
+    // suite is busy; a press landing in the settle microtask would join the old scan.
+    await waitForRollup(cachePath, (parsed) => parsed.sessions.fork !== undefined
+      && parsed.sessions.fork.missingSince === undefined && parsed.sessions.keep !== undefined);
+    await new Promise((resolve) => setImmediate(resolve));
+    // Remove the seeded session from both the listing and the store and let the grace pass.
+    forkListed = false;
+    storeHasFork = false;
+    await settled(builder, { force: true });
+    await waitForRollup(cachePath, (parsed) => parsed.sessions.fork !== undefined
+      && typeof parsed.sessions.fork.missingSince === 'number');
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    await settled(builder, { force: true });
+    const compacted = await waitForRollup(cachePath, (parsed) => parsed.deleted !== undefined
+      && parsed.deleted.tombs !== undefined && parsed.deleted.tombs.fork !== undefined);
+    assert.ok(compacted.deleted.items.fork !== undefined, 'the tombstone carries the full per-session detail');
+    builder.stop();
+
+    // Restore it to the store only, with no platform total (seeded rows never have one).
+    storeHasFork = true;
+    const pending = createHandlers({ get: () => undefined }, { ...baseOptions, maintenanceDelayMs: 60_000 });
+    const held = await settled(pending, { force: true });
+    assert.deepEqual(totalOfWireDays(held.days), [40, 9, 0, 0], 'the tombstone keeps counting while the log waits to be read');
+    assert.equal(held.foregroundPending, false);
+    assert.equal(held.maintenancePending, true);
+    const stillHeld = await waitForRollup(cachePath, (parsed) => parsed.deleted !== undefined
+      && parsed.deleted.tombs !== undefined && parsed.deleted.tombs.fork !== undefined
+      && parsed.sessions.fork === undefined);
+    assert.ok(stillHeld.deleted.items.fork !== undefined, 'the tombstone is not removed before a replacement row exists');
+    pending.stop();
+
+    const finish = createHandlers({ get: () => undefined }, { ...baseOptions, maintenanceDelayMs: 1 });
+    await settled(finish, { force: true });
+    const restored = await waitForAggregate(finish, (value) => value.models.some((entry) => entry.key === 'prov/fork')
+      && value.scope.pending === 0, 4000);
+    assert.deepEqual(totalOfWireDays(restored.days), [40, 9, 0, 0], 'restoring counts the seeded session exactly once');
+    const buckets = new Map(restored.models.map((entry) => [entry.key, entry.buckets]));
+    assert.deepEqual(buckets.get('prov/fork'), [30, 7, 0, 0]);
+    const done = await waitForRollup(cachePath, (parsed) => parsed.sessions.fork !== undefined
+      && parsed.sessions.fork.placed !== false && parsed.deleted.tombs.fork === undefined);
+    assert.deepEqual(done.deleted.days, {}, 'the deleted aggregate is empty after the tombstone is settled');
+    finish.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+test('a rollup read failure is logged and never overwritten', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  try {
+    const messages = [];
+    const handlers = createHandlers({ get: () => undefined }, {
+      sessionQuery: stubQuery([]), cachePath: dir, aggregateTtlMs: 0,
+      log: (level, message) => { messages.push({ level, message }); },
+    });
+    await settled(handlers, { force: true });
+    assert.ok(messages.some((entry) => entry.level === 'error' && /rollup could not be read/.test(entry.message)),
+      'the persistence failure is reported through the host logger');
+    assert.ok(messages.every((entry) => !/sessionId|tokenUsage|messages/i.test(entry.message)),
+      'the logged text carries no session content');
+    handlers.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+test('the warming and normal payloads carry the host day anchor for the browser', async () => {
+  const handlers = createHandlers({ get: () => undefined }, {
+    sessionQuery: stubQuery([]), cachePath: null, aggregateTtlMs: 60_000,
+    dayKey: () => '2031-02-03',
+  });
+  const cold = await handlers.summary({});
+  assert.equal(cold.warming, true, 'the first answer has no data yet');
+  assert.equal(cold.today, '2031-02-03', 'even the warming answer carries the host local day');
+  const ready = await settled(handlers);
+  assert.equal(ready.today, '2031-02-03', 'and so does the published aggregate');
+  handlers.stop();
+});
+
+test('a legacy TEMP rollup is imported into the DSH data directory and the old file is left alone', async () => {
+  const { mkdtemp, writeFile, readFile, readdir, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const dataDir = join(dir, 'data');
+  const legacy = join(dir, 'legacy-rollup.json');
+  try {
+    await writeFile(legacy, JSON.stringify({
+      version: 5,
+      savedAt: Date.now(),
+      sessions: {
+        kept: {
+          marker: 'old',
+          days: { [DAY]: { 'prov/m': [4, 2, 0, 0] } },
+          stats: { [DAY]: { turns: 1, steps: 1, toolMs: 0, llmMs: 0, open: 0 } },
+          placed: true,
+        },
+      },
+      deleted: { days: {}, stats: {}, tombs: {} },
+      aggregate: null,
+    }), 'utf8');
+    const persistence = { persistenceId: '["jsonl","C:/store"]', list: async () => [] };
+    const handlers = createHandlers({ get: () => undefined }, {
+      sessionQuery: stubQuery([]), sessionPersistence: persistence,
+      dataDir, legacyCachePath: legacy, aggregateTtlMs: 60_000,
+    });
+    const payload = await settled(handlers, { force: true });
+    assert.deepEqual(totalOfWireDays(payload.days), [4, 2, 0, 0], 'the imported history is served before any current session exists');
+    let written = null;
+    for (let i = 0; i < 100; i += 1) {
+      try {
+        const files = await readdir(dataDir);
+        const name = files.find((entry) => entry.startsWith('rollup-') && entry.endsWith('.json'));
+        if (name !== undefined) {
+          written = JSON.parse(await readFile(join(dataDir, name), 'utf8'));
+          if (written.sessions !== undefined && written.sessions.kept !== undefined) break;
+        }
+      } catch (e) {
+        // Directory not written yet.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(written !== null && written.sessions.kept !== undefined, 'the imported rollup is written under the DSH data directory');
+    assert.deepEqual(written.sessions.kept.days[DAY]['prov/m'], [4, 2, 0, 0]);
+    assert.ok((await readFile(legacy, 'utf8')).includes('"kept"'), 'the old TEMP file is left untouched');
+    handlers.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+test('a seeded session read through the persistence handle drops its entire inherited prefix', async () => {
+  const T = 1789000000000;
+  const events = sessionEvents('parent', usage(100, 50, 0, 0), T);
+  const header = { id: 'fork', isSeeded: true, version: 4, createdAt: T };
+  const query = {
+    listSessions: async () => [{ header, live: false, persisted: true }],
+    listEvents: async () => events.map((event, index) => ({ seq: index, type: event.type, time: event.time })),
+    readSession: async () => { throw new Error('the handle read must be used'); },
+  };
+  let opens = 0;
+  const persistence = {
+    open: async () => {
+      opens += 1;
+      return {
+        inheritedEventCount: events.length,
+        read: async () => ({ events }),
+        close: async () => {},
+      };
+    },
+  };
+  const handlers = createHandlers({ get: () => undefined }, {
+    sessionQuery: query, sessionPersistence: persistence, cachePath: null,
+    aggregateTtlMs: 60_000, maxDecodesPerScan: 2,
+  });
+  const payload = await settled(handlers);
+  assert.equal(opens, 1, 'the closed seeded log is read once through the handle');
+  assert.deepEqual(payload.models, [], 'a fork whose whole log is the inherited prefix counts nothing');
+  assert.deepEqual(totalOfWireDays(payload.days), [0, 0, 0, 0]);
+  assert.equal(payload.scope.failed, 0);
+  handlers.stop();
+});
+
+test('cache-hit scans with platform totals do not rewrite an unchanged rollup', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  const T = 1789000000000;
+  try {
+    const session = { header: { id: 's1', isSeeded: false, version: 4, createdAt: T }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), T) };
+    const persistence = {
+      persistenceId: '["jsonl","C:/store"]',
+      list: async () => [{ header: session.header, revision: 'rev-1', eventCount: 4, sizeBytes: 100 }],
+    };
+    const projections = {
+      getProjectionsFromCache: () => ({
+        asOfSeq: 10,
+        values: { tokenUsage: { uncachedInputTokens: 4, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0 } },
+        meta: {},
+      }),
+    };
+    const query = stubQuery([session]);
+    const handlers = createHandlers({ get: () => undefined }, {
+      sessionQuery: query, sessionPersistence: persistence, sessionProjections: projections,
+      cachePath, aggregateTtlMs: 60_000, maintenanceDelayMs: 60_000,
+    });
+    await settled(handlers);
+    const first = await waitForRollup(cachePath, (parsed) => parsed.sessions.s1 !== undefined);
+    const savedAt = first.savedAt;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const second = await settled(handlers, { force: true });
+    assert.equal(second.scope.reused, 1);
+    const after = JSON.parse(await (await import('node:fs/promises')).readFile(cachePath, 'utf8'));
+    assert.equal(after.savedAt, savedAt, 'an unchanged cache-hit scan leaves the rollup file untouched');
+    handlers.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+test('a metadata failure with a known total no longer leaves a foreground retry loop', async () => {
+  const T = 1789000000000;
+  const header = { id: 'live', isSeeded: false, version: 4, createdAt: T };
+  let observes = 0;
+  const query = {
+    listSessions: async () => [{ header, live: true, persisted: false }],
+    observeSession: async () => { observes += 1; throw new Error('observation unavailable'); },
+    listEvents: async () => [],
+    readSession: async () => { throw new Error('should not be read'); },
+  };
+  const projections = {
+    getProjectionsFromCache: () => ({
+      asOfSeq: 10,
+      values: { tokenUsage: { uncachedInputTokens: 4, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0 } },
+      meta: {},
+    }),
+  };
+  const handlers = createHandlers({ get: () => undefined }, {
+    sessionQuery: query, sessionProjections: projections, cachePath: null,
+    aggregateTtlMs: 60_000, maintenanceDelayMs: 1, catchUpDelayMs: 1,
+  });
+  const first = await settled(handlers);
+  assert.equal(first.scope.foregroundPending, 0, 'a parked known-total session is not a foreground loop');
+  assert.equal(first.scope.maintenancePending, 0);
+  assert.equal(first.maintenancePending, false);
+  assert.equal(observes, 1);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(observes, 1, 'the failure does not self-trigger repeated foreground scans');
+  handlers.stop();
+});
+
+test('a failed store listing is not retried a second time in the same scan', async () => {
+  let lists = 0;
+  const persistence = {
+    persistenceId: '["jsonl","C:/store"]',
+    list: async () => { lists += 1; throw new Error('store unavailable'); },
+  };
+  const handlers = createHandlers({ get: () => undefined }, {
+    sessionQuery: stubQuery([]), sessionPersistence: persistence, cachePath: null,
+    aggregateTtlMs: 60_000, maintenanceDelayMs: 60_000,
+  });
+  await settled(handlers, { force: true });
+  assert.equal(lists, 1, 'the backfill reuses this scan\'s failed listing attempt instead of paying a second timeout');
+  handlers.stop();
+});
+
+test('switching the active store rebinds the rollup file and loads the new store history', async () => {
+  const { mkdtemp, mkdir, writeFile, readFile, rm } = await import('node:fs/promises');
+  const { createHash } = await import('node:crypto');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const dataDir = join(dir, 'data');
+  const T = 1789000000000;
+  const STORE_A = '["jsonl","C:/store-a"]';
+  const STORE_B = '["jsonl","C:/store-b"]';
+  const hashOf = (key) => createHash('sha256').update(key).digest('hex').slice(0, 16);
+  const pathA = join(dataDir, 'rollup-' + hashOf(STORE_A) + '.json');
+  const pathB = join(dataDir, 'rollup-' + hashOf(STORE_B) + '.json');
+  try {
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(pathB, JSON.stringify({
+      version: 5,
+      fold: 2,
+      store: STORE_B,
+      savedAt: Date.now(),
+      sessions: {
+        b1: {
+          marker: 'rev-b1',
+          days: { [DAY]: { 'prov/m': [50, 5, 0, 0] } },
+          stats: { [DAY]: { turns: 1, steps: 1, toolMs: 0, llmMs: 0, open: 0 } },
+          placed: true,
+          fold: 2,
+          savedAt: 10,
+        },
+      },
+      deleted: { days: {}, stats: {}, tombs: {} },
+      aggregate: null,
+    }), 'utf8');
+    const persistence = { persistenceId: STORE_A, list: async () => [] };
+    const handlers = createHandlers({ get: () => undefined }, {
+      sessionQuery: stubQuery([]), sessionPersistence: persistence, dataDir,
+      legacyCachePath: join(dir, 'no-legacy.json'),
+      aggregateTtlMs: 60_000, maintenanceDelayMs: 60_000,
+    });
+    await settled(handlers, { force: true });
+    const aDoc = await waitForRollup(pathA, (parsed) => parsed.store === STORE_A);
+    assert.deepEqual(Object.keys(aDoc.sessions), [], 'store A starts empty');
+    // Let the first scan settle fully before the identity changes; otherwise the next
+    // press can join the already-finishing scan instead of starting a new one.
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    persistence.persistenceId = STORE_B;
+    const switched = await settled(handlers, { force: true });
+    assert.deepEqual(totalOfWireDays(switched.days), [50, 5, 0, 0], 'store B\'s rollup is loaded after the identity switches');
+    assert.deepEqual(switched.models.map((entry) => entry.key), ['prov/m']);
+    const bDoc = await waitForRollup(pathB, (parsed) => parsed.store === STORE_B && parsed.sessions.b1 !== undefined);
+    assert.ok(bDoc.sessions.b1 !== undefined);
+    const aAgain = JSON.parse(await readFile(pathA, 'utf8'));
+    assert.equal(aAgain.store, STORE_A, 'store A\'s file is not overwritten with store B data');
+    assert.deepEqual(Object.keys(aAgain.sessions), []);
+    handlers.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+test('a headerless store snapshot is never mistaken for a missing archived session', async () => {
+  const { mkdtemp, writeFile, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  const T = 1788000000000;
+  try {
+    await writeFile(cachePath, JSON.stringify({
+      version: 5,
+      fold: 2,
+      savedAt: Date.now(),
+      sessions: {
+        x: {
+          marker: 'rev-x',
+          days: { [DAY]: { 'prov/m': [4, 2, 0, 0] } },
+          stats: { [DAY]: { turns: 1, steps: 1, toolMs: 0, llmMs: 0, open: 0 } },
+          placed: true,
+          fold: 2,
+          savedAt: 10,
+        },
+      },
+      deleted: { days: {}, stats: {}, tombs: {} },
+      aggregate: null,
+    }), 'utf8');
+    const persistence = {
+      persistenceId: '["jsonl","C:/store"]',
+      // A damaged snapshot entry is not evidence that the archived session vanished.
+      list: async () => [{ header: null }],
+    };
+    const handlers = createHandlers({ get: () => undefined }, {
+      sessionQuery: stubQuery([]), sessionPersistence: persistence, cachePath,
+      aggregateTtlMs: 60_000, deletedGraceMs: 20, backfillIntervalMs: 0, maintenanceDelayMs: 60_000,
+    });
+    await settled(handlers, { force: true });
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    const second = await settled(handlers, { force: true });
+    assert.deepEqual(totalOfWireDays(second.days), [4, 2, 0, 0]);
+    const file = JSON.parse(await readFile(cachePath, 'utf8'));
+    assert.ok(file.sessions.x !== undefined, 'the archived row is kept while the listing is incomplete');
+    assert.equal(file.deleted.tombs.x, undefined, 'and it is not tombstoned after the grace period');
+    handlers.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+test('a restored tombstoned session keeps its detailed history when the log cannot be read', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  const T = 1789000000000;
+  const tombDays = { [DAY]: { 'prov/m': [100, 50, 0, 0] } };
+  const tombStats = { [DAY]: { turns: 1, steps: 1, toolMs: 5, llmMs: 7, open: 0 } };
+  try {
+    await writeFile(cachePath, JSON.stringify({
+      version: 5,
+      fold: 2,
+      savedAt: Date.now(),
+      sessions: {},
+      deleted: {
+        days: tombDays,
+        stats: tombStats,
+        tombs: { gone: [100, 50, 0, 0] },
+        items: { gone: { days: tombDays, stats: tombStats, savedAt: 123 } },
+      },
+      aggregate: null,
+    }), 'utf8');
+    const header = { id: 'gone', isSeeded: false, version: 4, createdAt: T };
+    const session = { header, unreadable: true, inheritedEventCount: 0, events: sessionEvents('m', usage(100, 50, 0, 0), T) };
+    const projections = {
+      getProjectionsFromCache: () => ({
+        asOfSeq: 9,
+        values: { tokenUsage: { uncachedInputTokens: 100, outputTokens: 50, cacheReadTokens: 0, cacheWriteTokens: 0 } },
+        meta: {},
+      }),
+    };
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const saveBoundary = Date.now();
+    const handlers = createHandlers({ get: () => undefined }, {
+      sessionQuery: stubQuery([session]), sessionProjections: projections, cachePath,
+      aggregateTtlMs: 60_000, maintenanceDelayMs: 60_000, maxDecodesPerScan: 2,
+    });
+    const payload = await settled(handlers);
+    assert.deepEqual(payload.models.map((entry) => entry.key), ['prov/m'], 'the tombstone detail is not replaced by an unknown-model placeholder');
+    assert.deepEqual(payload.models[0].buckets, [100, 50, 0, 0]);
+    const day = payload.days.find((entry) => entry.d === DAY);
+    assert.deepEqual(day.s, tombStats[DAY], 'efficiency counters from the tombstone survive the failed restore read');
+    const saved = await waitForRollup(cachePath, (parsed) => parsed.savedAt >= saveBoundary);
+    assert.ok(saved.deleted.tombs.gone !== undefined, 'the tombstone stays in the deleted aggregate');
+    assert.ok(saved.deleted.items.gone !== undefined);
+    assert.deepEqual(saved.deleted.items.gone.days, tombDays, 'and its detailed days are still intact');
+    assert.equal(saved.sessions.gone, undefined, 'no error-only row is persisted next to a tombstone');
+    handlers.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+test('deleting a failed restoration row again keeps its detailed tombstone', async () => {
+  const { mkdtemp, writeFile, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  const tombDays = { [DAY]: { 'prov/m': [100, 50, 0, 0] } };
+  const tombStats = { [DAY]: { turns: 1, steps: 1, toolMs: 5, llmMs: 7, open: 0 } };
+  try {
+    await writeFile(cachePath, JSON.stringify({
+      version: 5,
+      fold: 2,
+      savedAt: Date.now(),
+      sessions: {
+        gone: {
+          marker: 'seen',
+          error: 'Error: unreadable log',
+          days: {},
+          placed: false,
+          savedAt: 500,
+        },
+      },
+      deleted: {
+        days: tombDays,
+        stats: tombStats,
+        tombs: { gone: [100, 50, 0, 0] },
+        items: { gone: { days: tombDays, stats: tombStats, savedAt: 123 } },
+      },
+      aggregate: null,
+    }), 'utf8');
+    const persistence = { persistenceId: '["jsonl","C:/store"]', list: async () => [] };
+    const handlers = createHandlers({ get: () => undefined }, {
+      sessionQuery: stubQuery([]), sessionPersistence: persistence, cachePath,
+      aggregateTtlMs: 60_000, deletedGraceMs: 20, backfillIntervalMs: 0, maintenanceDelayMs: 60_000,
+    });
+    const first = await settled(handlers, { force: true });
+    assert.deepEqual(totalOfWireDays(first.days), [100, 50, 0, 0], 'the tombstone still counts the session');
+    const firstFile = await waitForRollup(cachePath, (parsed) => parsed.sessions.gone === undefined
+      && parsed.deleted.tombs.gone !== undefined);
+    assert.deepEqual(firstFile.deleted.items.gone.days, tombDays, 'an error-only row never replaces the detailed tombstone on disk');
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    const second = await settled(handlers, { force: true });
+    assert.deepEqual(totalOfWireDays(second.days), [100, 50, 0, 0], 're-deleting the failed row keeps the history');
+    const secondFile = JSON.parse(await readFile(cachePath, 'utf8'));
+    assert.equal(secondFile.sessions.gone, undefined);
+    assert.ok(secondFile.deleted.tombs.gone !== undefined);
+    assert.deepEqual(secondFile.deleted.items.gone.days, tombDays);
+    assert.deepEqual(secondFile.deleted.items.gone.stats, tombStats);
+    handlers.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
 });

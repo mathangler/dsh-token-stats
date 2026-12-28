@@ -1807,15 +1807,25 @@ test('an archived legacy entry is re-derived under the current fold without losi
       listEvents: async () => [],
       readSession: async () => { throw new Error('handle path was unavailable'); },
     };
+    const published = [];
     const handlers = createHandlers(
       { get: (name) => (name === 'sessionPersistence' ? persistence : undefined) },
-      { sessionQuery: query, sessionProjections: projections, cachePath, aggregateTtlMs: 0 },
+      {
+        sessionQuery: query, sessionProjections: projections, cachePath, aggregateTtlMs: 0,
+        maintenanceDelayMs: 1, catchUpDelayMs: 1,
+        onPublished: (value) => { published.push(value); },
+      },
     );
-    const first = await settled(handlers);
+    const foreground = await settled(handlers);
+    assert.equal(foreground.scope.archivedRead, 0, 'the foreground pass returns without waiting for archive logs');
+    assert.equal(foreground.foregroundPending, false);
+    assert.equal(foreground.maintenancePending, true);
+    const first = await waitForAggregate(handlers, (value) => value.models.some((entry) => entry.key === 'prov/m'
+      && entry.buckets.length === 4 && entry.buckets[0] === 7 && entry.buckets[1] === 2));
     assert.equal(opens, 1, 'the archived log is opened once');
     assert.equal(reads, 1);
-    assert.equal(first.scope.archived, 1);
-    assert.equal(first.scope.archivedRead, 1, 'the archived split is derived from its own log');
+    assert.equal(foreground.scope.archived, 1, 'the cached total is recovered during the foreground scan');
+    assert.ok(published.some((value) => value.scope.archivedRead === 1), 'the archived split is derived from its own log');
     assert.equal(first.scope.archivedPending, 0);
     assert.equal(first.scope.pending, 0);
     assert.deepEqual(totalOfWireDays(first.days), [7, 2, 3, 1]);
@@ -1867,7 +1877,7 @@ test('archived re-derivation reports pending through the fast cap and resumes af
     { get: (name) => (name === 'sessionPersistence' ? persistence : undefined) },
     {
       sessionQuery: query, sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000,
-      maxDecodesPerScan: 1, catchUpDelayMs: 100, catchUpMaxRounds: 1, catchUpRestDelayMs: 450,
+      maxDecodesPerScan: 1, catchUpDelayMs: 100, maintenanceDelayMs: 100, catchUpMaxRounds: 1, catchUpRestDelayMs: 450,
       onPublished: (value) => { published.push(value); },
     },
   );
@@ -1877,27 +1887,36 @@ test('archived re-derivation reports pending through the fast cap and resumes af
   };
   await handlers.summary({});
   await waitPublished(1);
-  assert.equal(published[0].scope.archivedRead, 1);
-  assert.equal(published[0].scope.archivedPending, 2);
-  assert.equal(published[0].scope.pending, 2, 'the archived backlog is visible as pending');
+  assert.equal(published[0].scope.archivedRead, 0, 'the first publication is the foreground answer');
+  assert.equal(published[0].scope.foregroundPending, 0);
+  assert.equal(published[0].scope.maintenancePending, 3, 'all archived work is maintenance, not foreground');
   const duringFast = await handlers.summary({});
-  assert.equal(duringFast.stale, true, 'the aggregate is stale while work is queued');
+  assert.equal(duringFast.foregroundPending, false, 'a click no longer waits for archived work');
+  assert.equal(duringFast.maintenancePending, true);
+  assert.equal(duringFast.stale, true, 'legacy aggregate freshness still reports queued work');
   assert.equal(duringFast.pending, true);
   await waitPublished(2);
-  assert.equal(published[1].scope.archivedRead, 1, 'the second round derives one more archived log');
-  assert.equal(published[1].scope.archivedPending, 1);
+  assert.equal(published[1].scope.archivedRead, 1, 'the first maintenance round derives one archived log');
+  assert.equal(published[1].scope.archivedPending, 2);
   const duringRest = await handlers.summary({});
-  assert.equal(duringRest.stale, true, 'the aggregate stays stale across the rest window');
-  assert.equal(duringRest.pending, true, 'and pending remains true while the slow timer is armed');
+  assert.equal(duringRest.stale, true, 'legacy aggregate freshness stays stale across the rest window');
+  assert.equal(duringRest.pending, true, 'and legacy pending remains true while the slow timer is armed');
+  assert.equal(duringRest.foregroundPending, false, 'but foreground refresh is complete');
+  assert.equal(duringRest.maintenancePending, true, 'and the remaining work is reported as maintenance');
   assert.equal(duringRest.scanning, false, 'resting does not claim a scan is running');
   await waitPublished(3);
-  assert.equal(published[2].scope.archivedRead, 1, 'the slow continuation derives the final archived log');
-  assert.equal(published[2].scope.archivedPending, 0);
-  assert.equal(published[2].scope.pending, 0);
+  assert.equal(published[2].scope.archivedRead, 1, 'the slow continuation resumes after resting');
+  assert.equal(published[2].scope.archivedPending, 1);
+  await waitPublished(4);
+  assert.equal(published[3].scope.archivedRead, 1, 'the final archived log is derived');
+  assert.equal(published[3].scope.archivedPending, 0);
+  assert.equal(published[3].scope.maintenancePending, 0);
   await new Promise((resolve) => setTimeout(resolve, 0));
   const final = await handlers.summary({});
   assert.equal(final.stale, false);
   assert.equal(final.pending, false, 'the slow continuation clears pending once the backlog is finished');
+  assert.equal(final.maintenancePending, false);
+  assert.equal(final.foregroundPending, false);
   assert.equal(final.scanning, false);
   assert.deepEqual(reads.map((id) => ids.indexOf(id)).sort(), [0, 1, 2], 'all three archived logs were read once');
   handlers.stop();
@@ -1919,16 +1938,21 @@ test('an unreadable archived log is attempted once and does not keep catch-up al
     persistenceId: '["jsonl","C:/store"]',
     list: async () => [{ header }],
   };
+  const published = [];
   const handlers = createHandlers(
     { get: (name) => (name === 'sessionPersistence' ? persistence : undefined) },
     {
       sessionQuery: query, sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000,
-      maxDecodesPerScan: 1, catchUpDelayMs: 5, catchUpMaxRounds: 0, catchUpRestDelayMs: 20,
+      maxDecodesPerScan: 1, catchUpDelayMs: 5, maintenanceDelayMs: 5, catchUpMaxRounds: 0, catchUpRestDelayMs: 20,
+      onPublished: (value) => { published.push(value); },
     },
   );
-  const first = await settled(handlers);
+  const foreground = await settled(handlers);
+  assert.equal(foreground.scope.archivedFailed, 0, 'the foreground answer returns before maintenance attempts the archive');
+  const first = await waitForAggregate(handlers, (value) => value.maintenancePending === false
+    && published.some((entry) => entry.scope.archivedFailed === 1));
   assert.equal(reads, 1, 'the corrupt archived log is attempted once');
-  assert.equal(first.scope.archivedFailed, 1);
+  assert.ok(published.some((value) => value.scope.archivedFailed === 1));
   assert.equal(first.scope.archivedRead, 0);
   assert.equal(first.scope.archivedPending, 0);
   assert.equal(first.scope.pending, 0);
@@ -1939,6 +1963,127 @@ test('an unreadable archived log is attempted once and does not keep catch-up al
   assert.equal(reads, 1, 'later scans do not retry the same terminal failure forever');
   assert.equal(second.scope.archivedFailed, 0, 'the failed entry stays remembered rather than re-queued');
   assert.equal(second.pending, false);
+  handlers.stop();
+});
+
+test('a foreground press completes while a legacy listed session waits for background maintenance', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-token-stats-test-'));
+  const cachePath = join(dir, 'rollup.json');
+  try {
+    const legacy = { header: { id: 'legacy', isSeeded: false, version: 4, createdAt: 1788000000000 }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1788000000000) };
+    const fresh = { header: { id: 'fresh', isSeeded: false, version: 4, createdAt: 1789000000000 }, inheritedEventCount: 0, events: sessionEvents('fresh', usage(30, 5, 0, 0), 1789000000000) };
+    await writeFile(cachePath, JSON.stringify({
+      version: 5,
+      savedAt: Date.now(),
+      sessions: {
+        legacy: {
+          marker: '4:3',
+          days: { [DAY]: { 'prov/m': [1, 1, 0, 0] } },
+          stats: { [DAY]: { turns: 1, steps: 1, toolMs: 0, llmMs: 0, open: 0 } },
+          cachedBuckets: [4, 2, 0, 0],
+          cachedSeq: 7,
+          placed: true,
+        },
+      },
+      deleted: { days: {}, stats: {}, tombs: {} },
+      aggregate: null,
+    }), 'utf8');
+    const totals = { uncachedInputTokens: 4, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    const projections = {
+      getProjectionsFromCache: (header) => (header.id === 'legacy'
+        ? { asOfSeq: 7, values: { tokenUsage: totals }, meta: {} }
+        : undefined),
+    };
+    const query = stubQuery([legacy, fresh]);
+    const handlers = createHandlers({ get: () => undefined }, {
+      sessionQuery: query, sessionProjections: projections, cachePath, aggregateTtlMs: 0,
+      maintenanceDelayMs: 10000, catchUpDelayMs: 10000,
+    });
+    const answer = await settled(handlers, { force: true });
+    assert.deepEqual(query.reads, ['fresh'], 'the press reads only the foreground session, not the legacy re-derivation');
+    assert.equal(answer.foregroundPending, false, 'the foreground answer is complete');
+    assert.equal(answer.foregroundScanning, false);
+    assert.equal(answer.maintenancePending, true, 'legacy re-derivation remains background maintenance');
+    assert.equal(answer.scanning, false, 'no scan is claimed to be running');
+    assert.equal(answer.scope.maintenancePending, 1);
+    assert.deepEqual(answer.models.find((entry) => entry.key === 'prov/fresh').buckets, [30, 5, 0, 0], 'the fresh usage is published without waiting for the legacy entry');
+    handlers.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  }
+});
+
+test('an explicit refresh during a maintenance rest cancels the rest and resumes upkeep promptly', async () => {
+  const ids = ['b1', 'b2'];
+  const headers = new Map(ids.map((id, index) => [id, { id, isSeeded: false, version: 4, createdAt: 1788000000000 + index }]));
+  const totals = new Map(ids.map((id, index) => [id, {
+    uncachedInputTokens: 10 + index, outputTokens: 2 + index, cacheReadTokens: 3, cacheWriteTokens: 0,
+  }]));
+  const projections = {
+    getProjectionsFromCache: (header) => ({ asOfSeq: 40 + ids.indexOf(header.id), values: { tokenUsage: totals.get(header.id) }, meta: {} }),
+  };
+  const query = {
+    listSessions: async () => [],
+    listEvents: async () => [],
+    readSession: async (id) => {
+      const index = ids.indexOf(id);
+      return {
+        session: headers.get(id),
+        inheritedEventCount: 0,
+        events: sessionEvents('m', usage(10 + index, 2 + index, 3, 0), 1788000000000 + index),
+      };
+    },
+  };
+  const persistence = {
+    persistenceId: '["jsonl","C:/store"]',
+    list: async () => ids.map((id) => ({ header: headers.get(id) })),
+  };
+  const published = [];
+  const handlers = createHandlers(
+    { get: (name) => (name === 'sessionPersistence' ? persistence : undefined) },
+    {
+      sessionQuery: query, sessionProjections: projections, cachePath: null, aggregateTtlMs: 60_000,
+      maxDecodesPerScan: 1, catchUpDelayMs: 20, maintenanceDelayMs: 20, catchUpMaxRounds: 1, catchUpRestDelayMs: 1000,
+      onPublished: (value) => { published.push({ value, at: Date.now() }); },
+    },
+  );
+  const waitCount = async (count, timeoutMs) => {
+    const until = Date.now() + timeoutMs;
+    while (published.length < count && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.ok(published.length >= count, 'expected publication count ' + count);
+  };
+  await handlers.summary({});
+  await waitCount(2, 1500);
+  assert.equal(published[0].value.scope.foregroundPending, 0);
+  assert.equal(published[0].value.scope.maintenancePending, 2);
+  assert.equal(published[1].value.scope.archivedRead, 1, 'one maintenance round ran before the rest');
+  assert.equal(published[1].value.scope.archivedPending, 1);
+  assert.equal(published[1].value.scope.maintenancePending, 1);
+
+  // The next automatic round is now in the 1000ms rest. A click must not wait for it.
+  const clickAt = Date.now();
+  const clicked = await handlers.refresh({});
+  assert.equal(clicked.foregroundPending, false, 'the click foreground pass is complete');
+  assert.equal(clicked.maintenancePending, true, 'background upkeep is still pending');
+  await waitCount(4, 700);
+  assert.equal(published[3].value.scope.archivedPending, 0, 'upkeep resumed and finished the last archive');
+  assert.ok(published[3].at - clickAt < 700, 'the old 1000ms rest timer was cancelled and replaced by the normal cadence');
+  handlers.stop();
+});
+
+test('a starved scan still guarantees one decode when its wall budget is already exhausted', async () => {
+  const session = (id, time) => ({ header: { id, isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), time) });
+  const query = stubQuery([session('first', 1789000000000), session('second', 1789000001000)]);
+  const handlers = createHandlers({ get: () => undefined }, {
+    sessionQuery: query, cachePath: null, aggregateTtlMs: 60_000, splitBudgetMs: -1, maxDecodesPerScan: 2,
+  });
+  const answer = await settled(handlers);
+  assert.deepEqual(query.reads, ['first'], 'one real decode happens even though every clock check is over budget');
+  assert.equal(answer.scope.read, 1, 'the round is not a zero-read busy loop');
+  assert.equal(answer.scope.foregroundPending, 1, 'the remaining second session is still pending');
+  assert.equal(answer.foregroundPending, true);
   handlers.stop();
 });
 
@@ -2002,6 +2147,23 @@ async function settled(handlers, options = {}) {
   // filesystem I/O, which needs more than a turn of the event loop. Callers that
   // care call `flushed` themselves.
   return value;
+}
+
+/**
+ * Poll summary until the scheduler publishes an aggregate matching a predicate.
+ * Background maintenance intentionally runs after the foreground click answer, so
+ * tests about it must wait for its own SSE-visible publication instead of treating
+ * the first foreground result as the final state.
+ */
+async function waitForAggregate(handlers, predicate, timeoutMs = 2500) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    last = await handlers.summary({});
+    if (predicate(last)) return last;
+  }
+  throw new Error('aggregate did not reach the expected state: ' + JSON.stringify(last === null ? null : last.scope));
 }
 
 /**

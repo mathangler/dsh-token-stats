@@ -1586,26 +1586,33 @@ test('a push frame reads the fresh answer; reconnects and the backstop reconcile
     'when the stream is not open the fallback forces a reconcile');
 });
 
-test('pending catch-up answers keep the long polling budget and show updating state', () => {
+test('foreground pending keeps the long polling budget while maintenance alone does not hold refresh feedback', () => {
   const { __test } = loadClient().mod;
   assert.equal(__test.staleFollowUp({ stale: false, scanning: false, pending: true, days: [] }, 0), true,
-    'a queued follow-up scan is not a final answer');
+    'a legacy host with a queued follow-up scan is not a final answer');
   assert.equal(
     __test.staleFollowUp({ stale: true, scanning: false, pending: true, days: [] }, __test.STALE_MAX_TRIES),
     true,
-    'pending rides the long scan budget instead of the short stale one',
+    'legacy pending still rides the long scan budget instead of the short stale one',
   );
   assert.equal(
     __test.staleFollowUp({ stale: true, scanning: false, pending: true, days: [] }, __test.SCAN_MAX_TRIES),
     false,
     'and stays bounded',
   );
+  const foreground = { stale: true, scanning: false, pending: true, foregroundPending: true, foregroundScanning: false, maintenancePending: true, maintenanceScanning: false, days: [] };
+  assert.equal(__test.staleFollowUp(foreground, 0), true, 'foreground work is followed');
+  assert.equal(__test.staleFollowUp(foreground, __test.SCAN_MAX_TRIES - 1), true, 'with the long scanning budget');
+  assert.equal(__test.staleFollowUp(foreground, __test.SCAN_MAX_TRIES), false, 'and the same bound');
+  const maintenanceOnly = { stale: true, scanning: true, pending: true, foregroundPending: false, foregroundScanning: false, maintenancePending: true, maintenanceScanning: true, days: [] };
+  assert.equal(__test.staleFollowUp(maintenanceOnly, 0), false, 'background maintenance alone never keeps a click updating');
   assert.ok(__test.FALLBACK_POLL_MS >= 10000 && __test.FALLBACK_POLL_MS <= 15000, 'the fallback poll is 10–15s');
-  assert.equal(__test.ZH.catchingUp, '仍在补齐…');
+  assert.equal(__test.ZH.catchingUp, '后台补齐中…');
   assert.equal(__test.ZH.refreshing, '更新中…');
-  assert.equal(__test.EN.catchingUp, 'Still catching up…');
+  assert.equal(__test.EN.catchingUp, 'Background catch-up…');
   assert.equal(__test.EN.refreshing, 'Updating…');
-  assert.ok(source.includes("payload !== null && payload.pending === true"), 'the header renders the catching-up state');
+  assert.ok(source.includes("typeof payload.maintenancePending === 'boolean'"), 'the header uses the maintenance split when the host provides it');
+  assert.ok(source.includes("title: t('catchingUp')"), 'the single status slot carries its full wording as a tooltip');
 });
 
 test('client refresh logic versions answers and queues, rather than drops, updates during a press', () => {
@@ -1616,7 +1623,9 @@ test('client refresh logic versions answers and queues, rather than drops, updat
   assert.ok(source.includes('const request = ++requestSeq.current;'), 'each request gets a ticket');
   assert.ok(source.includes('requestSeq.current === request'), 'only the newest request may write state');
   assert.ok(source.includes('queuedQuiet.current = true;'), 'a quiet trigger during a press is remembered');
-  assert.ok(source.includes('if (alive.current !== false) load(false, 0, true);'), 'and flushed after the press settles');
+  assert.ok(source.includes('if (alive.current !== false) load(false, 0, true, 0);'), 'and flushed after the press settles');
+  assert.ok(source.includes('scheduleFollowUp(() => load(false, tries + 1, isQuiet, ticket)'), 'a press follow-up keeps its owner ticket');
+  assert.ok(source.includes('if (ticket !== 0 && pressOwner.current === ticket) setRefreshing(true);'), 'only a press chain turns the spinner back on');
   assert.ok(source.includes('if (generatedAt >= appliedAt.current)'), 'an older aggregate cannot overwrite a newer one');
   const timerAt = source.indexOf('const scheduleFollowUp = (fn, delay) => {');
   assert.ok(timerAt > 0, 'one follow-up scheduler exists');

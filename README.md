@@ -395,11 +395,19 @@ below follows from that.
   change arriving while it is in flight remains ahead in the revision, the aggregate
   stays `stale` / `pending`, and the client follows up automatically. Catch-up rounds
   broadcast after each successful publish; partial numbers may rise progressively while
-  the UI shows "Updating… / Still catching up…". With no stream attached the change only
+  the UI shows "Updating…" only for an active click and "Background catch-up…" for upkeep.
+  With no stream attached the change only
   advances the dirty revision; the next open or summary ignores a fresh TTL and scans.
-  The fast chain is capped at 40 rounds to keep the host responsive; unfinished work
-  stays reported as `pending`/`stale` and continues on a slower 30-second retry instead
-  of being silently abandoned or reported as fresh.
+  Foreground freshness and background maintenance are separate work queues:
+  `foregroundPending`/`foregroundScanning` and
+  `maintenancePending`/`maintenanceScanning` travel beside the legacy
+  `pending`/`stale`/`scanning` aggregate. A click cancels an armed maintenance
+  rest timer, runs foreground work first, and resumes upkeep afterwards. Each
+  eligible round guarantees at least one decode even when a slow event-loop yield
+  has already consumed the wall budget, so a starved host cannot loop with
+  `read = 0`. Background rounds use a slower cadence, cap fast bursts at 40 and
+  then rest for 30 seconds; remaining maintenance stays truthful without holding
+  a click's "Updating…" state.
   Frames travel over `<channel>/events` (SSE, 20s heartbeat) and the payload carries
   `push: true` only after the subscription really succeeded, so the browser never opens
   one against a dead endpoint.
@@ -424,6 +432,15 @@ below follows from that.
   (two overlapping presses still share one) and waits up to `DEFAULT_PRESS_WAIT_MS`
   (500ms) for it, so a warm scan comes back finished in one round trip: measured
   40–61ms per press, `stale: false`, no follow-up request.
+* **Only an explicit click owns the button's updating feedback.** A press keeps
+  "Updating…" and the disabled button only until its own foreground refresh has
+  published (or errors). Background archive/legacy upkeep no longer extends that
+  state. Once the click completes, the button is usable again and the same single
+  header status slot shows "Background catch-up…" while maintenance remains.
+  Quiet SSE updates, reconnect reconciles, the 60-second tick and degraded polling
+  never set the button to "Updating…" or disable it. The status slot stays on one
+  line and single-line ellipsis with a full-text tooltip protects narrow layouts;
+  the button never shrinks and the title can yield space without wrapping.
 * **The panel keeps itself current, and the client cannot be stranded by races.** While
   open and visible it performs a quiet forced reconcile every 60s; returning to the tab
   asks for a summary immediately (no 15s gate). While SSE is not OPEN or errors, the

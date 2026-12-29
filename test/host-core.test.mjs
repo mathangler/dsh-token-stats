@@ -2864,6 +2864,48 @@ test('model display names are resolved when the llm service is mounted', async (
   assert.equal(payload.models[0].name, 'Model M');
 });
 
+test('a model catalog change invalidates cached names and marks the aggregate dirty', async () => {
+  const query = stubQuery([{ header: { id: 's1', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) }]);
+  let calls = 0;
+  let displayName = 'Model M';
+  const ctx = {
+    get: (name) => (name === 'llm'
+      ? {
+        listModels: async (provider) => {
+          calls += 1;
+          return provider === 'prov' ? [{ provider, id: 'm', name: displayName }] : [];
+        },
+      }
+      : undefined),
+  };
+  // A long TTL proves the invalidation, not the TTL, is what refreshes the name.
+  const handlers = createHandlers(ctx, { sessionQuery: query, cachePath: null, aggregateTtlMs: 600_000 });
+  const first = await settled(handlers);
+  assert.equal(first.models[0].name, 'Model M');
+  assert.equal(calls, 1);
+
+  displayName = 'Model M2';
+  assert.equal(handlers.invalidateModelNames('prov'), true, 'a catalog change clears the cached names');
+  assert.equal(handlers.invalidateModelNames('prov'), false, 'a second notification before the rebuild is a no-op');
+  assert.equal(calls, 1, 'the invalidation itself does not call the provider');
+
+  // A dirty-only summary starts the scan in the background and may answer from
+  // the previous aggregate before the scan has even marked itself in flight, so
+  // wait for the rebuilt label instead of trusting a single `summary()` answer.
+  await handlers.summary({});
+  let second = null;
+  for (let i = 0; i < 100; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const value = await handlers.summary({});
+    if (value.warming !== true && value.models[0].name === 'Model M2') { second = value; break; }
+  }
+  assert.ok(second !== null, 'the dirty aggregate is rescanned and published');
+  assert.equal(second.models[0].name, 'Model M2', 'the next summary rebuilds the labels');
+  assert.equal(calls, 2, 'names are resolved once more, without re-reading an unchanged session');
+  assert.equal(query.reads.filter((id) => id === 's1').length, 1, 'the session log was not decoded again');
+  handlers.stop();
+});
+
 test('a failing llm service degrades to raw model ids', async () => {
   const query = stubQuery([{ header: { id: 's1', isSeeded: false }, inheritedEventCount: 0, events: sessionEvents('m', usage(4, 2, 0, 0), 1789000000000) }]);
   const ctx = { get: (name) => (name === 'llm' ? { listModels: async () => { throw new Error('provider is not mounted'); } } : undefined) };

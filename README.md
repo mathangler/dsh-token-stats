@@ -3,9 +3,14 @@
 Token usage statistics for DeepSeek Harness: a **Usage** entry in the left sidebar
 opens a standalone main-area page, and the same panel is also available in Settings.
 
-Version 0.12.0 focuses on keeping history durable, making refresh work predictable,
-and improving accessibility. It adds no new chart or entry point and does not change
-the package's Node or dependency requirements.
+Version 0.12.1 follows 0.12.0 with host and UI alignment for DSH 0.4.1-alpha.1. It reads
+the platform timer through `ctx.get('std:timer')`, invalidates cached model names when
+`llm/models-updated` fires, forwards `showEfficiency` through slot inject hooks (with a
+fallback for older hosts), adopts host font, radius and settings-card tokens, gives
+segmented controls the host's tablist keyboard semantics, and portals chart tooltips to
+the document. It adds no chart or entry point and does not change the package's Node or
+dependency requirements. `engines.dsh` is intentionally not declared, so a future DSH
+upgrade never blocks loading the plugin.
 
 ## What it shows
 
@@ -72,14 +77,16 @@ Configure the Host row in the profile's `cordis.patch.yml`:
 |---|---|---|
 | `maxModels` | `8` | Number of models that keep their own slice; must be at least 1. The tail becomes "Other models" |
 | `retainSessions` | `true` | Keep contribution from sessions no longer in the current listing. `false` limits the totals to currently listed sessions |
-| `showEfficiency` | `true` | Set to `false` to remove the efficiency card only. Read live from the synced Config ref, so a runtime change reaches the next render without remounting |
+| `showEfficiency` | `true` | Set to `false` to remove the efficiency card only. On current DSH the config field is injected through the slot's `hooks` compartment; older hosts fall back to reading the synced Config ref. A runtime change reaches the next render without remounting |
 | `sidebarOrder` | `50` | Left-sidebar row order. Does not move the Settings section. Reload or restart `dsh web` after editing |
 
 ## Install and compatibility
 
-Requires Node.js 20 or newer. Release 0.12.0 was built and verified against DSH
-`0.4.0-rc.1`; no broader DSH compatibility range is declared, and other DSH versions
-should be treated as untested.
+Requires Node.js 20 or newer. Release 0.12.1 was built and verified against DSH
+`0.4.1-alpha.1` (0.12.0 was verified against `0.4.0-rc.1`). `engines.dsh` is
+intentionally not declared: the plugin uses optional service reads and fallbacks, so a
+future DSH version does not get refused at load time. Other DSH versions should still
+be treated as untested.
 
 ```bash
 dsh plugin --profile web add github:mathangler/dsh-token-stats
@@ -272,6 +279,15 @@ changed logs (about 1.6 s in the last isolated preview); that is the cold-read p
 not the steady-state click path. The 1.5 MB rollup's unchanged-content check and
 serialization cost about 8–10 ms of those scans.
 
+Measured with 0.12.1 on DSH 0.4.1-alpha.1 against a copy of the real profile (182 listed
+sessions, 259 itemized tombstones, a 1.5 MB rollup): an idle `/summary` answered in
+about 4 ms; an explicit `/refresh` took 109–118 ms over HTTP, with a 95–103 ms internal
+scan and **zero log decodes** (all 182 sessions reused). In the browser the button
+entered "Updating…" after about 12 ms and returned to "Refresh" after 108 ms once the
+initial warm-up traffic had settled. The isolated copy keeps its own rollup and
+projection-cache copy, so these numbers do not include work caused by the copy's first
+scan.
+
 The following operation measurements are from the 0.11 era. They explain why avoiding
 a log decode matters, but they are **not** a 0.12 end-to-end result:
 
@@ -301,8 +317,15 @@ measured end to end in a real browser; a cold or changed log still pays for its 
 * Charts have accessible labels. The heatmap and trend chart each expose one roving
   tab stop with arrow-key navigation; the weekly view has keyboard-navigable bars.
   The heatmap includes a labelled colour-scale legend.
-* Tooltips flip or clamp inside the viewport, hide on scroll/resize/Escape, can be
-  opened by touch/pen, and wrap long labels within a 320 px maximum width.
+* Segmented controls are tablists with roving tab stops. Left/Right/Up/Down move to the
+  next or previous enabled option (wrapping around), Home/End jump to the first or last
+  enabled option, and focus follows the selected option.
+* Body text follows the host content font-size setting. Corners use the host radius
+  tokens; Settings surfaces use the host settings-card material. Chart geometry labels
+  stay at their fixed small sizes so the plotted grid cannot collide at large text sizes.
+* Tooltips are portaled through the host document layer above dialogs. They flip or
+  clamp inside the viewport, hide on scroll/resize/Escape, can be opened by touch/pen,
+  and wrap long labels within a 320 px maximum width.
 * Animations and transitions are disabled under `prefers-reduced-motion: reduce`.
 * The "Updated" clock and date formatting follow the active locale; transport error
   messages are localized when they occur. Displayed "today", preset dates, and the
@@ -336,7 +359,8 @@ display-name lookup: when the platform's `llm` service is available, the plugin 
 `llm.listModels(provider)` for providers present in the data, and a provider adapter may
 query the network to answer that list-models request. The plugin does not send usage
 figures, prompts, or session contents with it. If no `llm` service is mounted, model rows
-use raw ids and no lookup is made.
+use raw ids and no lookup is made. Resolved names are cached briefly and invalidated as
+soon as `llm/models-updated` reports a catalog change.
 
 Token totals and history stay in the local rollup under the DSH data directory. Keep
 that file in whatever backup scheme you use for local application data if you want the

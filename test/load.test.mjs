@@ -209,6 +209,23 @@ function testPayload(generatedAt, extra) {
   }, extra || {});
 }
 
+/** A minimal HostObservable: getSnapshot/subscribe plus a test setter. */
+function makeHostObservable(initial) {
+  let value = initial;
+  const listeners = new Set();
+  return {
+    getSnapshot: () => value,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    set(next) {
+      value = next;
+      for (const listener of [...listeners]) listener();
+    },
+  };
+}
+
 /** Stable stand-ins for the controller's localized failure text. */
 function localizeFailureForTest(result) {
   const map = {
@@ -342,8 +359,8 @@ test('the main page keeps the host page column and the sticky header', () => {
     'the page scrolls inside itself');
   assert.ok(css.includes('max-width:calc(960px + 2 * clamp(24px, 4vw, 48px))'),
     'the page column matches the host 960px pages');
-  assert.ok(css.includes('.dts-page .dts-head-title{font-size:20px;line-height:28px;font-weight:500}'),
-    'the page title uses the host first-level page step');
+  assert.ok(css.includes('.dts-page .dts-head-title{font-size:var(--dts-fs-20);line-height:var(--dts-lh-20);font-weight:500}'),
+    'the page title uses the host first-level page step through the shared type scale');
   assert.ok(css.includes('.dts-page .dts-cards{grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}'),
     'the main page gives overview cards room for the seven-day range (four columns at 960px)');
   assert.ok(css.includes('.dts-page .dts-card-sub{white-space:nowrap}'),
@@ -492,24 +509,105 @@ test('chart series use the categorical static ramp, never a theme-neutral alias'
   assert.ok(!/\.dts-(pie-3d|rim-)/.test(css), 'the removed extrusion/rim styling must not linger');
 });
 
-test('surfaces match the shell settings cards verbatim', () => {
+test('surfaces follow the shell settings cards through host material tokens', () => {
   const loaded = loadClient();
   const css = loaded.styleTags[0].textContent;
-  // Read out of dsh-client-ui-settings-plugins:
-  //   .card{border:.5px solid var(--dsw-alias-border-l4);
-  //         background:var(--dsw-alias-bg-layer-3);border-radius:16px}
-  // Two earlier attempts got this wrong in opposite directions: first a
-  // bg-layer-1 surface with a border (the shell's *input* treatment), then a
-  // borderless module-platform surface at 12px. Both read as a different design.
+  // The shell exposes settings-card material as tokens; the root maps them to
+  // the card surface, the standalone page keeps its layer-3 surface, and both
+  // use the host corner scale instead of a literal radius.
+  assert.ok(css.includes('.dts-root{display:flex;flex-direction:column;height:100%;min-height:0;color:var(--dsw-alias-label-primary);font:inherit;--dts-surface-fill:var(--dsw-alias-settings-card-fill,var(--dsw-alias-bg-layer-3));--dts-surface-stroke:var(--dsw-alias-settings-card-stroke,var(--dsw-alias-border-l4))}'),
+    'the root maps the shell settings-card tokens with safe fallbacks');
+  assert.ok(css.includes('.dts-page .dts-root{height:auto;min-height:100%;--dts-surface-fill:var(--dsw-alias-bg-layer-3);--dts-surface-stroke:var(--dsw-alias-border-l4)}'),
+    'the main page keeps its layer-3 / border-l4 surface');
   for (const name of ['dts-card', 'dts-section']) {
     const start = css.indexOf('.' + name + '{');
     assert.ok(start >= 0, 'expected a rule for .' + name);
     const text = css.slice(start, css.indexOf('}', start) + 1);
-    assert.ok(text.includes('border:.5px solid var(--dsw-alias-border-l4)'), name + ' must use the shell hairline: ' + text);
-    assert.ok(text.includes('background:var(--dsw-alias-bg-layer-3)'), name + ' must use the shell surface: ' + text);
-    assert.ok(text.includes('border-radius:16px'), name + ' must use the shell radius: ' + text);
+    assert.ok(text.includes('border:.5px solid var(--dts-surface-stroke)'), name + ' must use the mapped shell hairline: ' + text);
+    assert.ok(text.includes('background:var(--dts-surface-fill)'), name + ' must use the mapped shell surface: ' + text);
+    assert.ok(text.includes('border-radius:var(--dsw-radius-xl)'), name + ' must use the host corner scale: ' + text);
   }
   assert.ok(/\.dts-input\{[^}]*height:32px/.test(css), 'inputs follow the shell 32px control height');
+});
+
+test('the type scale and radii follow host font and corner tokens', () => {
+  const css = loadClient().styleTags[0].textContent;
+  const ruleOf = (selector) => {
+    let start = -1;
+    for (let from = 0; ;) {
+      const at = css.indexOf(selector + '{', from);
+      if (at < 0) break;
+      // Skip the shared `.dts-root,.dts-tip{...}` list when asked for `.dts-tip`.
+      if (at === 0 || css[at - 1] !== ',') { start = at; break; }
+      from = at + 1;
+    }
+    assert.ok(start >= 0, 'expected a rule for ' + selector);
+    return css.slice(start, css.indexOf('}', start) + 1);
+  };
+  // The shared scale is relative to the host content font size and clamped.
+  const scale = [
+    ['--dts-fs-12', 'clamp(12px,calc(var(--dsh-content-font-size,14px) - 2px),17px)'],
+    ['--dts-fs-13', 'clamp(13px,calc(var(--dsh-content-font-size,14px) - 1px),19px)'],
+    ['--dts-fs-14', 'clamp(13px,var(--dsh-content-font-size,14px),22px)'],
+    ['--dts-fs-15', 'clamp(14px,calc(var(--dsh-content-font-size,14px) + 1px),23px)'],
+    ['--dts-fs-16', 'clamp(15px,calc(var(--dsh-content-font-size,14px) + 2px),24px)'],
+    ['--dts-fs-20', 'clamp(18px,calc(var(--dsh-content-font-size,14px) + 6px),28px)'],
+  ];
+  for (const [name, value] of scale) {
+    assert.ok(css.includes(name + ':' + value), name + ' must track --dsh-content-font-size, got ' + ruleOf('.dts-root,.dts-tip'));
+  }
+  assert.ok(css.includes('.dts-root,.dts-tip{'), 'the scale is shared with a portaled tooltip');
+  // Line heights grow with their own step; at the 14px default they reproduce
+  // the previous pixels: 12/18, 13/20, 14/18, 15/20, 16/24 and 20/28.
+  for (const [name, value] of [
+    ['--dts-lh-12', 'calc(var(--dts-fs-12) + 6px)'],
+    ['--dts-lh-13', 'calc(var(--dts-fs-13) + 7px)'],
+    ['--dts-lh-14', 'calc(var(--dts-fs-14) + 4px)'],
+    ['--dts-lh-15', 'calc(var(--dts-fs-15) + 5px)'],
+    ['--dts-lh-16', 'calc(var(--dts-fs-16) + 8px)'],
+    ['--dts-lh-20', 'calc(var(--dts-fs-20) + 8px)'],
+  ]) {
+    assert.ok(css.includes(name + ':' + value), name + ' must grow with its font step');
+  }
+  // Body and heading sizes use the scale; only the fixed 10/11px small text
+  // (including chart geometry labels) keeps a literal pixel size.
+  const literalSizes = [...css.matchAll(/font-size:(\d+)px/g)].map((match) => Number(match[1]));
+  assert.ok(literalSizes.length > 0, 'the fixed small text still has literal sizes');
+  assert.ok(literalSizes.every((size) => size <= 11), '12px+ text must use the shared scale, saw ' + literalSizes.join(', '));
+  assert.ok(literalSizes.includes(10) && literalSizes.includes(11), '10px and 11px small text stay fixed');
+  // Every corner comes from a host radius token; the circular pulse dot stays 50%.
+  const radii = [...css.matchAll(/border-radius:([^;}]+)/g)].map((match) => match[1]);
+  assert.ok(radii.length > 0);
+  for (const radius of radii) {
+    assert.ok(radius === '50%' || /^var\(--dsw-radius-(xs|sm|md|lg|xl)\)$/.test(radius),
+      'a literal radius bypasses the host corner scale: ' + radius);
+  }
+  for (const token of ['--dsw-radius-xs', '--dsw-radius-sm', '--dsw-radius-md', '--dsw-radius-lg', '--dsw-radius-xl']) {
+    assert.ok(css.includes(token), token + ' should be used by the mapped radii');
+  }
+  // Fixed dimensions that could clip at the largest font step grow with it.
+  const pageButton = ruleOf('.dts-page-btn');
+  assert.ok(pageButton.includes('font-size:var(--dts-fs-14)'), 'pager arrows follow the 14px step');
+  assert.ok(pageButton.includes('min-width:24px') && pageButton.includes('min-height:24px'), 'pager arrows stay at least 24px');
+  assert.ok(pageButton.includes('width:calc(var(--dts-fs-14) + 10px)') && pageButton.includes('height:calc(var(--dts-fs-14) + 10px)'),
+    'pager arrows grow with their font step');
+  assert.ok(css.includes('--dts-bar-name-width:calc(var(--dts-fs-12) * 4 + 8px)'), 'bar labels derive 56px from --dts-fs-12');
+  assert.ok(css.includes('--dts-bar-indent:calc(var(--dts-bar-name-width) + 10px)'), 'bar legends share the 66px indent at default');
+  const barName = ruleOf('.dts-bar-name');
+  assert.ok(barName.includes('width:var(--dts-bar-name-width)'), 'bar names use the shared bar width');
+  assert.ok(ruleOf('.dts-bar-legend').includes('padding-left:var(--dts-bar-indent)'), 'bar legends use the shared bar indent');
+  assert.ok(ruleOf('.dts-bar-note').includes('padding-left:var(--dts-bar-indent)'), 'bar notes use the shared bar indent');
+  const button = ruleOf('.dts-btn');
+  assert.ok(button.includes('height:28px') && ruleOf('.dts-seg-btn').includes('height:28px'),
+    'buttons keep their 28px height, which holds the largest 12px-step line');
+  // Tooltip: portaled outside the root, so it states its own font and z-index.
+  const tip = ruleOf('.dts-tip');
+  assert.ok(tip.includes('z-index:1100'), 'the tooltip sits above host overlays');
+  assert.ok(tip.includes('font-family:var(--dsw-font-family,inherit)'), 'the tooltip carries the host font');
+  assert.ok(tip.includes('font-size:var(--dts-fs-12)'), 'the tooltip keeps its 12px step on the shared scale');
+  assert.ok(tip.includes('line-height:calc(var(--dts-fs-12) + 4px)'), 'the tooltip line height grows with its font');
+  assert.ok(tip.includes('pointer-events:none'), 'the tooltip never intercepts the pointer');
+  assert.ok(css.includes('@media (prefers-reduced-motion:reduce)'), 'reduced-motion rules remain');
 });
 
 test('the smoothed line never overshoots its own data', () => {
@@ -1997,6 +2095,75 @@ test('showEfficiency is read through plain and synced config references', () => 
   assert.equal(countLive(), 0, 'a runtime showEfficiency change reaches the next render through the synced ref');
 });
 
+test('a HostObservable showEfficiency is injected as a slot hook into both routes', () => {
+  const payload = {
+    generatedAt: 0,
+    today: '2025-03-05',
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [10, 0, 0, 0] }],
+    days: [{ d: '2025-03-05', b: [10, 0, 0, 0], m: [[0, 10, 0, 0, 0]], s: { turns: 1, steps: 1, toolMs: 1000, llmMs: 1000, open: 0 } }],
+    range: { first: '2025-03-05', last: '2025-03-05' },
+  };
+  const source = makeHostObservable(true);
+  const loaded = loadClient('zh', { showEfficiency: source });
+  const { __test } = loaded.mod;
+  const settings = loaded.registrations.find((entry) => entry.name === 'settings.section');
+  const main = loaded.registrations.find((entry) => entry.name === 'main');
+  for (const entry of [settings, main]) {
+    assert.equal(typeof entry.inject, 'function', entry.name + ' must carry the observable inject');
+    const injected = entry.inject();
+    assert.deepEqual(Object.keys(injected), ['hooks']);
+    assert.equal(injected.hooks.showEfficiency, source, 'the inject preserves the host observable reference');
+  }
+
+  // Only a HostObservable (getSnapshot + subscribe) becomes a slot hook. Plain
+  // values and legacy synced-config getters/Proxies keep the old value read.
+  const plainOptions = [
+    undefined,
+    {},
+    { showEfficiency: true },
+    { showEfficiency: false },
+    { showEfficiency: { get: () => false } },
+    { showEfficiency: { get: () => false, subscribe: () => () => {} } },
+    new Proxy({}, {
+      get: (_target, key) => (key === 'showEfficiency' ? { get: () => false, subscribe: () => () => {} } : undefined),
+    }),
+  ];
+  for (const options of plainOptions) {
+    const plain = loadClient('zh', options);
+    for (const name of ['settings.section', 'main']) {
+      const entry = plain.registrations.find((candidate) => candidate.name === name);
+      assert.equal(entry.inject, undefined, name + ' must not inject a non-observable option');
+      assert.equal(Object.prototype.hasOwnProperty.call(entry, 'inject'), false, name + ' must omit inject entirely');
+    }
+  }
+
+  // The injected selector hook drives the efficiency card.
+  __test.seedPayload(payload);
+  const useShowEfficiency = (selector) => selector(source.getSnapshot());
+  const countWith = (component, props) => collectAll(component(props))
+    .filter((node) => node.type === __test.components.EfficiencySection).length;
+  assert.equal(countWith(settings.component, { useShowEfficiency }), 1, 'true keeps the card');
+  source.set(false);
+  assert.equal(countWith(settings.component, { useShowEfficiency }), 0, 'false hides the efficiency card');
+  assert.ok(collectAll(settings.component({ useShowEfficiency }))
+    .filter((node) => node.props !== undefined && node.props.className === 'dts-section').length >= 2,
+  'the other sections stay');
+  source.set(true);
+  assert.equal(countWith(settings.component, { useShowEfficiency }), 1, 'a later true shows it again');
+
+  // The main page wrapper forwards the slot props, including the injected hook.
+  const forwarded = { useShowEfficiency, useDocumentPortal: () => null };
+  const pageTree = main.component(forwarded);
+  const panelNode = collectAll(pageTree).find((node) => node.type === settings.component);
+  assert.ok(panelNode !== undefined, 'the main page renders the shared Panel');
+  assert.equal(panelNode.props, forwarded, 'TokenStatsPage forwards the props it received');
+  source.set(false);
+  assert.equal(countWith(panelNode.type, panelNode.props), 0, 'the main page sees the injected switch');
+  source.set(true);
+  assert.equal(countWith(panelNode.type, panelNode.props), 1);
+});
+
 test('charts expose labels, one roving tab stop per plot and a live status slot', () => {
   const { __test } = loadClient().mod;
   const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
@@ -2451,4 +2618,195 @@ test('a locale switch invalidates memoized labels', () => {
   assert.ok(source.includes('}), [shown, model, metric, t, locale]);'), 'efficiency rows recalc');
   assert.ok(source.includes("}[d.granularity];"), 'the granularity label is localized at render time, not cached in derived');
   assert.ok(!source.includes('d.granularityLabel'), 'no memoized localized granularity field remains');
+});
+
+test('tooltips render through the slot document portal when one is provided', () => {
+  const { __test } = loadClient().mod;
+  const tip = {
+    left: 12,
+    top: 34,
+    placement: 'below',
+    viewport: { width: 1000, height: 800 },
+    anchor: { x: 0, y: 0 },
+    measured: false,
+    lines: ['2025-03-05', [0, 'tokens', '10']],
+  };
+  function DocumentPortal(props) { return props.children; }
+
+  const inline = __test.renderTip(tip, undefined, null);
+  assert.equal(inline.type, 'div');
+  assert.equal(inline.props.className, 'dts-tip');
+  assert.equal(inline.props.role, 'tooltip');
+  assert.equal(inline.props.style.left, '12px');
+  assert.equal(inline.props.style.top, '34px');
+  assert.equal(inline.props['aria-hidden'], undefined, 'the tooltip stays exposed as role=tooltip');
+
+  const wrapped = __test.renderTip(tip, undefined, DocumentPortal);
+  assert.equal(wrapped.type, DocumentPortal, 'the tip is rendered inside the portal component');
+  assert.equal(wrapped.children.length, 1);
+  const inner = wrapped.children[0];
+  assert.equal(inner.type, 'div');
+  assert.equal(inner.props.className, 'dts-tip');
+  assert.equal(inner.props.style.left, '12px');
+  assert.equal(DocumentPortal({ children: inner }), inner, 'the portal is an ordinary function component');
+  assert.equal(__test.renderTip(null, undefined, DocumentPortal), null, 'no tip, no portal element');
+
+  // The ref measurement path is still attached inside the portal wrapper.
+  let measured = null;
+  const measuredTree = __test.renderTip(tip, (element) => { measured = element; }, DocumentPortal);
+  const measuredNode = measuredTree.children[0];
+  assert.equal(typeof measuredNode.props.ref, 'function', 'the tooltip keeps its measuring ref');
+  const fakeNode = { nodeType: 1 };
+  measuredNode.props.ref(fakeNode);
+  assert.equal(measured, fakeNode, 'the ref still receives the mounted tooltip element');
+
+  // All four tooltip charts take Portal from props and hand it to renderTip.
+  assert.equal((source.match(/useTip\(props\.Portal\)/g) || []).length, 4,
+    'all four tooltip charts pass their Portal through useTip');
+  assert.equal((source.match(/renderTip\(tip\.tip, tip\.measure, tip\.portal\)/g) || []).length, 2,
+    'both chart tooltip outlets forward the portal');
+
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const today = '2025-03-05';
+  __test.seedPayload({
+    generatedAt: Date.UTC(2025, 2, 5, 12, 0, 0),
+    today,
+    scope: { sessions: 2, failed: 0, retired: 0, seeded: 0 },
+    models: [
+      { key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [100, 10, 30, 0] },
+      { key: 'p/b', provider: 'p', model: 'b', name: 'Beta', buckets: [20, 4, 7, 0] },
+    ],
+    days: [
+      { d: '2025-03-04', b: [40, 6, 12, 0], m: [[0, 40, 6, 12, 0], [1, 0, 0, 0, 0]] },
+      { d: today, b: [60, 4, 18, 0], m: [[0, 60, 4, 18, 0], [1, 20, 4, 7, 0]] },
+    ],
+    range: { first: '2025-03-04', last: today },
+  });
+  let portalCalls = 0;
+  const useDocumentPortal = () => { portalCalls += 1; return DocumentPortal; };
+  const Panel = __test.createPanel({}, { translate: t, subscribeLocale: () => () => {} });
+  const tree = Panel({ useDocumentPortal });
+  assert.equal(portalCalls, 1, 'the portal component is resolved once per render');
+  const nodes = collectAll(tree);
+  for (const [name, component] of [
+    ['Heatmap', __test.components.Heatmap],
+    ['TrendChart', __test.components.TrendChart],
+    ['DonutChart', __test.components.DonutChart],
+  ]) {
+    const node = nodes.find((candidate) => candidate.type === component);
+    assert.ok(node !== undefined, name + ' must render');
+    assert.equal(node.props.Portal, DocumentPortal, name + ' receives the resolved portal component');
+  }
+  const plainHeat = collectAll(Panel()).find((node) => node.type === __test.components.Heatmap);
+  assert.equal(plainHeat.props.Portal, null, 'without the slot prop the tooltip falls back inline');
+});
+
+test('the segmented control follows host tablist keyboard semantics', () => {
+  const { __test } = loadClient().mod;
+  const options = [
+    { value: 'a', label: 'A' },
+    { value: 'b', label: 'B' },
+    { value: 'c', label: 'C', disabled: true },
+    { value: 'd', label: 'D' },
+  ];
+  const render = (props) => __test.components.Segmented(props);
+  const tabsOf = (tree) => collectAll(tree).filter((node) => node.type === 'button' && node.props.role === 'tab');
+
+  const tree = render({ label: 'Metric', options, value: 'b', onChange: () => {} });
+  const list = collectAll(tree).find((node) => node.props !== undefined && node.props.role === 'tablist');
+  assert.ok(list !== undefined, 'the control exposes a tablist');
+  assert.equal(list.props['aria-label'], 'Metric', 'the tablist carries the visible label');
+  const tabs = tabsOf(tree);
+  assert.equal(tabs.length, 4);
+  assert.deepEqual(tabs.map((tab) => tab.props['aria-selected']), [false, true, false, false],
+    'aria-selected follows the value');
+  assert.deepEqual(tabs.map((tab) => tab.props.tabIndex), [-1, 0, -1, -1],
+    'only the selected tab is in the tab order');
+  assert.deepEqual(tabs.map((tab) => tab.props['data-on']), ['0', '1', '0', '0'], 'the visual data-on hook stays');
+  assert.ok(tabs.every((tab) => !Object.prototype.hasOwnProperty.call(tab.props, 'aria-pressed')),
+    'aria-pressed is gone');
+  assert.equal(tabs[2].props.disabled, true, 'a disabled option stays unusable');
+
+  // Clicks only report a different, enabled value.
+  const clicks = [];
+  const clickTabs = tabsOf(render({ label: 'Metric', options, value: 'b', onChange: (value) => clicks.push(value) }));
+  clickTabs[1].props.onClick();
+  assert.deepEqual(clicks, [], 'clicking the selected tab does not fire onChange');
+  clickTabs[0].props.onClick();
+  clickTabs[2].props.onClick();
+  clickTabs[3].props.onClick();
+  assert.deepEqual(clicks, ['a', 'd'], 'clicking another enabled tab switches once per click');
+
+  const press = (opts, value, key, currentTarget) => {
+    const calls = [];
+    let prevented = 0;
+    const currentTabs = tabsOf(render({
+      label: 'Metric', options: opts, value, onChange: (next) => calls.push(next),
+    }));
+    const at = opts.findIndex((option) => option.value === value);
+    currentTabs[at].props.onKeyDown({
+      key,
+      preventDefault: () => { prevented += 1; },
+      currentTarget: currentTarget === undefined ? null : currentTarget,
+    });
+    return { calls, prevented };
+  };
+
+  for (const [key, expected] of [['ArrowRight', 'd'], ['ArrowDown', 'd'], ['End', 'd']]) {
+    const result = press(options, 'b', key);
+    assert.deepEqual(result.calls, [expected], 'b -> ' + key + ' lands on ' + expected);
+    assert.equal(result.prevented, 1, key + ' calls preventDefault');
+  }
+  for (const [key, expected] of [['ArrowLeft', 'a'], ['ArrowUp', 'a'], ['Home', 'a']]) {
+    const result = press(options, 'b', key);
+    assert.deepEqual(result.calls, [expected], 'b -> ' + key + ' lands on ' + expected);
+    assert.equal(result.prevented, 1, key + ' calls preventDefault');
+  }
+  assert.deepEqual(press(options, 'a', 'ArrowLeft').calls, ['d'], 'left wraps and skips the disabled option');
+  assert.deepEqual(press(options, 'd', 'ArrowRight').calls, ['a'], 'right wraps around the list');
+
+  const edges = [
+    { value: 'a', label: 'A' },
+    { value: 'b', label: 'B' },
+    { value: 'c', label: 'C', disabled: true },
+  ];
+  assert.deepEqual(press(edges, 'a', 'End').calls, ['b'], 'End lands on the last enabled option');
+  assert.deepEqual(press(edges, 'b', 'ArrowRight').calls, ['a'], 'right wraps past a disabled tail');
+
+  // A walk key that lands on the current value is still consumed but not re-reported.
+  for (const [key, value] of [['Home', 'a'], ['End', 'd']]) {
+    const result = press(options, value, key);
+    assert.deepEqual(result.calls, [], key + ' on its own endpoint must not re-fire onChange');
+    assert.equal(result.prevented, 1, 'the walk key is still consumed');
+  }
+  const allDisabled = [
+    { value: 'a', label: 'A', disabled: true },
+    { value: 'b', label: 'B', disabled: true },
+  ];
+  const none = press(allDisabled, 'a', 'ArrowRight');
+  assert.deepEqual(none.calls, [], 'nothing happens when every option is disabled');
+  assert.equal(none.prevented, 1);
+
+  for (const key of ['Enter', ' ', 'Tab', 'Escape']) {
+    const result = press(options, 'b', key);
+    assert.deepEqual(result.calls, [], key + ' is not a walk key');
+    assert.equal(result.prevented, 0, key + ' must not be prevented');
+  }
+
+  assert.equal(__test.walkSegmented(options, 1, 'ArrowRight').value, 'd');
+  assert.equal(__test.walkSegmented(options, 1, 'ArrowLeft').value, 'a');
+  assert.equal(__test.walkSegmented(options, 0, 'Home').value, 'a');
+  assert.equal(__test.walkSegmented(options, 3, 'End').value, 'd');
+  assert.equal(__test.walkSegmented(options, 1, 'ArrowRight').disabled, undefined);
+  assert.equal(__test.walkSegmented([{ value: 'x', disabled: true }], 0, 'ArrowRight'), undefined);
+  assert.equal(__test.walkSegmented([{ value: 'x', disabled: true }], 0, 'Home'), undefined);
+
+  // Focus follows the change so the roving tab stop stays on the focused tab.
+  const focused = [];
+  const focusHost = {
+    parentNode: { children: options.map((option) => ({ focus: () => focused.push(option.value) })) },
+  };
+  const focusResult = press(options, 'b', 'ArrowRight', focusHost);
+  assert.deepEqual(focusResult.calls, ['d']);
+  assert.deepEqual(focused, ['d'], 'focus moves to the newly selected tab');
 });

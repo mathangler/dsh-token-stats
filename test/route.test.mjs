@@ -50,7 +50,6 @@ function mount(config, options = {}) {
   // Optional alpha.2 services used by the durable-change path.
   const sessions = options.sessions;
   const persistence = options.persistence;
-  const std = options.stdTimer === undefined ? undefined : { timer: options.stdTimer };
   const listeners = new Map();
   const pendingInjects = [];
   let projectionsActive = options.deferProjections !== true;
@@ -61,9 +60,10 @@ function mount(config, options = {}) {
       if (name === 'sessionProjections') return projectionsActive ? projections : undefined;
       if (name === 'sessions') return sessions;
       if (name === 'sessionPersistence') return persistence;
+      if (name === 'std:timer') return options.stdTimer;
+      if (name === 'llm') return options.llm;
       return undefined;
     },
-    std,
     on: (name, listener) => {
       const list = listeners.get(name) ?? [];
       list.push(listener);
@@ -191,6 +191,14 @@ test('an unknown endpoint is refused with 404', async () => {
   assert.equal(res.statusCode, 404);
   assert.equal(parsed.error.code, 'token-stats/unknown-endpoint');
   assert.ok(parsed.error.message.includes('nope'));
+});
+
+test('internal handler controls are never reachable over HTTP', async () => {
+  for (const endpoint of ['invalidateModelNames', 'noteUsage', 'noteDurableChange', 'stop']) {
+    const { res, parsed } = await call({ url: CHANNEL + '/' + endpoint });
+    assert.equal(res.statusCode, 404, endpoint + ' must stay a Host-internal method');
+    assert.equal(parsed.error.code, 'token-stats/unknown-endpoint');
+  }
 });
 
 test('an oversized body is refused with 413', async () => {
@@ -611,7 +619,7 @@ test('a hidden durable flush with no panel is remembered and checked by the next
   mounted.dispose();
 });
 
-test('the alpha.2 timer helper owns the debounce and is cancelled on unload', async () => {
+test('the std:timer service owns the debounce and is cancelled on unload', async () => {
   const scheduled = [];
   const stdTimer = {
     timeout(callback, delay) {
@@ -644,6 +652,22 @@ test('the alpha.2 timer helper owns the debounce and is cancelled on unload', as
   assert.equal(scheduled[0].cancelled, true, 'unload cancels the warm-up timer');
   assert.equal(debounce.cancelled, true, 'unload cancels the pending change debounce');
   assert.equal(mounted.eventCount('session-persistence/flush'), 0, 'unload releases the flush subscription');
+});
+
+test('llm/models-updated is subscribed through the optional llm feed and released on unload', () => {
+  const sessionQuery = {
+    listSessions: async () => [],
+    listEvents: async () => [],
+    readSession: async () => { throw new Error('no sessions'); },
+  };
+  const mounted = mount(
+    { sessionQuery, cachePath: null, aggregateTtlMs: 60_000 },
+    { llm: { listModels: async () => [] } },
+  );
+  assert.equal(mounted.eventCount('llm/models-updated'), 1, 'the model metadata feed is subscribed');
+  assert.ok(mounted.warmups.some((names) => names.length === 1 && names[0] === 'llm'), 'llm stays an optional injection');
+  mounted.dispose();
+  assert.equal(mounted.eventCount('llm/models-updated'), 0, 'unload releases the model metadata feed');
 });
 
 test('unload and peer abort close open event streams', async () => {

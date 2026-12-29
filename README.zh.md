@@ -2,7 +2,7 @@
 
 DeepSeek Harness 的 Token 用量统计插件：左侧栏有「用量统计」入口，点击后在主区域打开独立页面；设置面板里也提供同一个面板。
 
-0.12.1 在 0.12.0 基础上对齐 DSH 0.4.1-alpha.1 的宿主与界面能力：改用 `ctx.get('std:timer')` 读取平台定时器；监听 `llm/models-updated` 使模型显示名缓存及时失效；通过 slot inject hooks 转发 `showEfficiency`（旧宿主保留回退）；字体、圆角与设置卡片材质改用宿主变量；分段控件采用宿主 tablist 键盘语义；图表 tooltip 通过文档 portal 渲染。它不新增图表或入口，也不改变包的 Node 与依赖要求。`engines.dsh` 有意不声明，避免未来 DSH 升级在加载阶段直接拦截插件。
+0.12.2 在 0.12.1 的 DSH 0.4.1-alpha.1 适配基础上，修复正确性、持久化与性能问题：陈旧的投影检查点不再遮蔽日志中的新用量；并发冷加载共享一次读取；`retainSessions: false` 会排除已有墓碑；重读失败会在 rollup 中保留上次贡献；rollup 锁不再抢占存活的所有者；在途扫描期间的 store 切换不会掩盖之后的新变更；未变化的扫描不再全量序列化 rollup。它不新增图表或入口，也不改变包的 Node 与依赖要求。`engines.dsh` 有意不声明，避免未来 DSH 升级在加载阶段直接拦截插件。
 
 ## 展示内容
 
@@ -44,14 +44,14 @@ DeepSeek Harness 的 Token 用量统计插件：左侧栏有「用量统计」�
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `maxModels` | `8` | 单独占一个分片的模型数，最小为 1；其余合并为「其他模型」 |
-| `retainSessions` | `true` | 保留已不在当前列表中的会话贡献。设为 `false` 时只统计当前列表中的会话 |
+| `maxModels` | `8` | 单独占一个分片的模型数，最小为 1、最大为 8；其余合并为「其他模型」 |
+| `retainSessions` | `true` | 保留已不在当前列表中的会话贡献。设为 `false` 时只统计当前列表中的会话，rollup 中已有的已删除会话墓碑也不计入本次结果 |
 | `showEfficiency` | `true` | 设为 `false` 时只移除效率卡。当前 DSH 通过槽位的 `hooks` 注入该配置；旧宿主回退为读取同步的 Config ref。运行期修改无需重挂载即可生效 |
 | `sidebarOrder` | `50` | 左侧栏行的顺序，不影响设置页区块。修改后需重载或重启 `dsh web` |
 
 ## 安装与兼容性
 
-需要 Node.js 20 或更高版本。0.12.1 的构建与验证基于 DSH `0.4.1-alpha.1`（0.12.0 基于 `0.4.0-rc.1` 验证）。`engines.dsh` 有意不声明：插件对可选服务使用读取与回退，未来 DSH 版本不会在加载阶段被拒绝；其他 DSH 版本仍应视为未测试。
+需要 Node.js 20 或更高版本。0.12.2 的构建与测试基于 DSH `0.4.1-alpha.1`（0.12.1 与 0.12.0 分别在更早的 alpha 与 rc 版本上验证）。`engines.dsh` 有意不声明：插件对可选服务使用读取与回退，未来 DSH 版本不会在加载阶段被拒绝；其他 DSH 版本仍应视为未测试。
 
 ```bash
 dsh plugin --profile web add github:mathangler/dsh-token-stats

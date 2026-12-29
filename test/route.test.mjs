@@ -27,6 +27,7 @@ test('the Host Config schema projects sidebarOrder and showEfficiency to the bro
   assert.equal(configured.maxModels, 4, 'ordinary fields stay plain Host values');
   assert.equal(configured.retainSessions, false);
   assert.equal(Config({ sidebarOrder: -5 }).sidebarOrder.get(), -5, 'any finite number is accepted');
+  assert.throws(() => Config({ maxModels: 9 }), 'maxModels cannot exceed the eight named colour slots');
 });
 
 /**

@@ -3,14 +3,15 @@
 Token usage statistics for DeepSeek Harness: a **Usage** entry in the left sidebar
 opens a standalone main-area page, and the same panel is also available in Settings.
 
-Version 0.12.1 follows 0.12.0 with host and UI alignment for DSH 0.4.1-alpha.1. It reads
-the platform timer through `ctx.get('std:timer')`, invalidates cached model names when
-`llm/models-updated` fires, forwards `showEfficiency` through slot inject hooks (with a
-fallback for older hosts), adopts host font, radius and settings-card tokens, gives
-segmented controls the host's tablist keyboard semantics, and portals chart tooltips to
-the document. It adds no chart or entry point and does not change the package's Node or
-dependency requirements. `engines.dsh` is intentionally not declared, so a future DSH
-upgrade never blocks loading the plugin.
+Version 0.12.2 builds on the 0.12.1 alignment with DSH 0.4.1-alpha.1 and fixes
+correctness, durability and performance issues: a stale projection checkpoint no longer
+hides newer log usage, concurrent cold loads share one read, `retainSessions: false`
+excludes existing tombstones, and failed re-reads keep their last contribution in the
+rollup. The rollup lock no longer steals from a live owner, an in-flight store switch
+cannot hide later revisions, and unchanged scans skip full rollup serialization. It adds
+no chart or entry point and does not change the package's Node or dependency
+requirements. `engines.dsh` is intentionally not declared, so a future DSH upgrade never
+blocks loading the plugin.
 
 ## What it shows
 
@@ -75,15 +76,15 @@ Configure the Host row in the profile's `cordis.patch.yml`:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `maxModels` | `8` | Number of models that keep their own slice; must be at least 1. The tail becomes "Other models" |
-| `retainSessions` | `true` | Keep contribution from sessions no longer in the current listing. `false` limits the totals to currently listed sessions |
+| `maxModels` | `8` | Number of models that keep their own slice; must be between 1 and 8. The tail becomes "Other models" |
+| `retainSessions` | `true` | Keep contribution from sessions no longer in the current listing. `false` limits the totals to currently listed sessions and excludes existing deleted-session tombstones from the payload |
 | `showEfficiency` | `true` | Set to `false` to remove the efficiency card only. On current DSH the config field is injected through the slot's `hooks` compartment; older hosts fall back to reading the synced Config ref. A runtime change reaches the next render without remounting |
 | `sidebarOrder` | `50` | Left-sidebar row order. Does not move the Settings section. Reload or restart `dsh web` after editing |
 
 ## Install and compatibility
 
-Requires Node.js 20 or newer. Release 0.12.1 was built and verified against DSH
-`0.4.1-alpha.1` (0.12.0 was verified against `0.4.0-rc.1`). `engines.dsh` is
+Requires Node.js 20 or newer. Release 0.12.2 is built and tested against DSH
+`0.4.1-alpha.1` (0.12.1 and 0.12.0 were verified against earlier alpha and rc builds). `engines.dsh` is
 intentionally not declared: the plugin uses optional service reads and fallbacks, so a
 future DSH version does not get refused at load time. Other DSH versions should still
 be treated as untested.

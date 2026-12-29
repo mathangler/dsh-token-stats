@@ -823,12 +823,77 @@ test('the trend granularity follows the range', () => {
   assert.equal(weeks.reduce((a, bucket) => a + bucket.keys.length, 0), days.length, 'no day may be dropped');
   const months = __test.bucketize(days, 'month');
   assert.equal(months.length, 12);
-  assert.deepEqual(months[0], { key: '2026-01', label: '2026-01', keys: __test.eachDay('2026-01-01', '2026-01-31') });
-  assert.equal(__test.bucketize(days, 'year').length, 1);
+  assert.deepEqual(months[0], {
+    key: '2026-01', label: '2026-01', first: '2026-01-01', last: '2026-01-31',
+    keys: __test.eachDay('2026-01-01', '2026-01-31'),
+  });
+  assert.ok(weeks.every((bucket) => bucket.first === bucket.keys[0] && bucket.last === bucket.keys[bucket.keys.length - 1]),
+    'every bucket names its actual first and last day');
+  const years = __test.bucketize(days, 'year');
+  assert.equal(years.length, 1);
+  assert.deepEqual([years[0].first, years[0].last], ['2026-01-01', '2026-12-31']);
+  const partialYear = __test.bucketize(['2026-06-15', '2026-06-16'], 'year');
+  assert.deepEqual([partialYear[0].first, partialYear[0].last], ['2026-06-15', '2026-06-16'],
+    'a partial bucket keeps the real range instead of padding to the calendar period');
   assert.deepEqual(__test.tickIndices(5, 3), [0, 2, 4]);
   assert.deepEqual(__test.tickIndices(1, 6), [0]);
   assert.deepEqual(__test.tickIndices(0, 6), []);
   assert.ok(__test.tickIndices(53, 6).length <= 6);
+});
+
+test('trend tooltips and accessible names describe the whole bucket range', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const view = (days) => {
+    const payload = {
+      generatedAt: 0,
+      today: days[days.length - 1],
+      scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+      models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [10, 2, 3, 0] }],
+      days: [{ d: days[0], b: [10, 2, 3, 0], m: [[0, 10, 2, 3, 0]] }],
+      range: { first: days[0], last: days[days.length - 1] },
+    };
+    const shown = [];
+    const tree = __test.components.TrendPlot({
+      t,
+      model: __test.prepare(payload),
+      metric: 'all',
+      days,
+      onShow: (event, lines) => { shown.push(lines); },
+    });
+    const hits = collectAll(tree).filter((node) => node.props !== undefined && node.props.className === 'dts-trend-hit');
+    return {
+      hits,
+      show(index) { hits[index].props.onMouseEnter({}); return shown[shown.length - 1]; },
+    };
+  };
+
+  const weekDays = __test.eachDay('2024-01-01', '2024-02-11');
+  assert.equal(__test.granularityFor(weekDays.length), 'week');
+  const weeks = view(weekDays);
+  assert.equal(weeks.hits.length, 6);
+  assert.equal(weeks.hits[0].props['aria-label'], '2024-01-01 \u2192 2024-01-07\uff1a15 tokens');
+  assert.equal(weeks.show(0)[0], '2024-01-01 \u2192 2024-01-07 \u00b7 15 tokens');
+
+  const monthDays = __test.eachDay('2024-01-01', '2024-06-30');
+  assert.equal(__test.granularityFor(monthDays.length), 'month');
+  const months = view(monthDays);
+  assert.equal(months.hits.length, 6);
+  assert.equal(months.hits[0].props['aria-label'], '2024-01-01 \u2192 2024-01-31\uff1a15 tokens');
+  assert.equal(months.show(0)[0], '2024-01-01 \u2192 2024-01-31 \u00b7 15 tokens');
+  assert.ok(months.hits[5].props['aria-label'].includes('2024-06-01 \u2192 2024-06-30'));
+
+  const yearDays = __test.eachDay('2022-01-01', '2024-12-31');
+  assert.equal(__test.granularityFor(yearDays.length), 'year');
+  const years = view(yearDays);
+  assert.equal(years.hits.length, 3);
+  assert.equal(years.hits[0].props['aria-label'], '2022-01-01 \u2192 2022-12-31\uff1a15 tokens');
+  assert.equal(years.show(0)[0], '2022-01-01 \u2192 2022-12-31 \u00b7 15 tokens');
+  assert.ok(years.hits[2].props['aria-label'].includes('2024-01-01 \u2192 2024-12-31'));
+
+  const dayView = view(__test.eachDay('2024-01-01', '2024-01-03'));
+  assert.equal(dayView.hits[0].props['aria-label'], '2024-01-01\uff1a15 tokens', 'a day bucket stays a single date');
+  assert.equal(dayView.show(0)[0], '2024-01-01 \u00b7 15 tokens');
 });
 
 test('the day-scale window adapts its week count to the measured width', () => {
@@ -1157,8 +1222,8 @@ test('the ring path closes an annulus', () => {
 
 test('unit-scaled formatting follows the active locale', () => {
   const { __test } = loadClient().mod;
-  const zh = (key) => ({ units: [[1e12, '万亿'], [1e8, '亿'], [1e4, '万'], [1e3, '千']] })[key];
-  const en = (key) => ({ units: [[1e12, 'T'], [1e9, 'B'], [1e6, 'M'], [1e3, 'K']] })[key];
+  const zh = (key) => ({ localeTag: 'zh-CN', units: [[1e12, '万亿'], [1e8, '亿'], [1e4, '万'], [1e3, '千']] })[key];
+  const en = (key) => ({ localeTag: 'en-US', units: [[1e12, 'T'], [1e9, 'B'], [1e6, 'M'], [1e3, 'K']] })[key];
   assert.equal(__test.formatUnits(999, zh), '999');
   assert.equal(__test.formatUnits(1500, zh), '1.5千');
   assert.equal(__test.formatUnits(45670, zh), '4.57万');
@@ -1167,9 +1232,42 @@ test('unit-scaled formatting follows the active locale', () => {
   assert.equal(__test.formatUnits(1500, en), '1.5K');
   assert.equal(__test.formatUnits(45670000, en), '45.7M');
   assert.equal(__test.formatUnits(1234567890, en), '1.23B');
-  assert.equal(__test.formatUnitsExact(45670, zh), '4.57万\uff08' + __test.formatFull(45670) + '\uff09');
+  assert.equal(__test.formatUnitsExact(45670, zh), '4.57万\uff08' + __test.formatFull(45670, 'zh-CN') + '\uff09');
+  assert.equal(__test.formatUnitsExact(1234567, en), '1.23M (1,234,567)', 'English uses half-width parentheses and a space');
+  assert.equal(__test.formatUnitsExact(45670, en), '45.7K (45,670)');
   assert.equal(__test.formatUnitsExact(999, zh), '999', 'below the first unit the exact number is already shown');
   assert.equal(__test.formatUnits(1234, () => undefined), __test.formatFull(1234), 'a locale with no unit table falls back to grouping');
+  const noUnitsDe = (key) => (key === 'localeTag' ? 'de-DE' : undefined);
+  assert.equal(__test.formatUnits(1234567, noUnitsDe), (1234567).toLocaleString('de-DE'),
+    'the unit-less fallback groups in the UI locale, not the browser locale');
+  assert.equal(__test.formatFull(1234567, 'de-DE'), (1234567).toLocaleString('de-DE'));
+  assert.equal(__test.formatFull(1234567, 'en-US'), (1234567).toLocaleString('en-US'));
+  assert.equal(__test.formatFull(1234567), (1234567).toLocaleString(), 'the locale argument stays optional');
+});
+
+test('dashboard exact-number titles use the UI locale tag', () => {
+  const { __test } = loadClient().mod;
+  const localeTag = 'de-DE';
+  const t = (key) => {
+    if (key === 'localeTag') return localeTag;
+    return __test.ZH[key] === undefined ? key : __test.ZH[key];
+  };
+  const payload = {
+    generatedAt: 1,
+    today: '2024-01-15',
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [1_000_000, 200_000, 34_567, 0] }],
+    days: [{ d: '2024-01-15', b: [1_000_000, 200_000, 34_567, 0], m: [[0, 1_000_000, 200_000, 34_567, 0]] }],
+    range: { first: '2024-01-15', last: '2024-01-15' },
+  };
+  __test.seedPayload(payload);
+  const Panel = __test.createPanel({}, { translate: t, subscribeLocale: () => () => {} });
+  const cards = collectAll(Panel()).filter((node) => node.type === __test.components.Card);
+  const lifetime = cards.find((node) => node.props.label === __test.ZH.statLifetime);
+  assert.ok(lifetime !== undefined, 'the lifetime card is rendered');
+  const deGrouped = (1_234_567).toLocaleString(localeTag);
+  assert.notEqual(deGrouped, (1_234_567).toLocaleString('en-US'), 'the fixture locale groups differently');
+  assert.equal(lifetime.props.title, deGrouped + ' ' + __test.ZH.tokens);
 });
 
 test('the all-inclusive metric matches the provider accumulator', () => {
@@ -2436,6 +2534,56 @@ test('controller: a new click takes over; an old response cannot release or pain
   await interleaved.resolve(1, testPayload(10));
   assert.deepEqual(interleaved.lastPress(), { busy: false, refreshing: false });
   assert.equal(interleaved.controller.getState().payload.generatedAt, 10);
+});
+
+test('controller: a click invalidates an in-flight quiet read so its late failure cannot poison the new payload', async () => {
+  for (const failure of [
+    { ok: false, code: 'timeout', error: 'timeout' },
+    { ok: false, code: 'network', error: 'offline' },
+  ]) {
+    const h = makeControllerHarness();
+    h.controller.start({ initial: false });
+    h.controller.quietNow();
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0].method, 'summary');
+    const quietSignal = h.calls[0].options.signal;
+    h.controller.click();
+    assert.equal(quietSignal.aborted, true, 'the click aborts the in-flight quiet request');
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.calls[1].method, 'refresh');
+    await h.resolve(1, testPayload(20, { days: [{ d: '2025-03-05', b: [1, 0, 0, 0], m: [] }] }));
+    assert.equal(h.controller.getState().error, '');
+    assert.equal(h.controller.getState().payload.generatedAt, 20);
+    assert.equal(h.controller.getState().payload.days.length, 1);
+    assert.deepEqual(h.lastPress(), { busy: false, refreshing: false });
+    await h.resolve(0, failure);
+    assert.equal(h.controller.getState().error, '', 'a superseded quiet failure must not overwrite the click result');
+    assert.equal(h.controller.getState().payload.generatedAt, 20, 'the click payload stays current');
+    assert.equal(h.controller.getState().payload.days.length, 1);
+  }
+});
+
+test('controller: a quiet trigger during a click still runs after the click and survives the superseded response', async () => {
+  const h = makeControllerHarness();
+  h.controller.start({ initial: false });
+  h.controller.quietNow();
+  const quietSignal = h.calls[0].options.signal;
+  h.controller.click();
+  assert.equal(quietSignal.aborted, true);
+  h.controller.quietNow();
+  assert.equal(h.calls.length, 2, 'the fresh quiet trigger waits for the press');
+  await h.resolve(1, testPayload(30));
+  assert.deepEqual(h.lastPress(), { busy: false, refreshing: false });
+  assert.equal(h.calls.length, 3, 'the fresh quiet read starts after the press releases');
+  assert.equal(h.calls[2].method, 'summary');
+  // The superseded read fails only now, while the fresh quiet read is in flight.
+  await h.resolve(0, { ok: false, code: 'timeout', error: 'timeout' });
+  assert.equal(h.controller.getState().error, '', 'the old quiet failure is ignored');
+  assert.equal(h.controller.getState().payload.generatedAt, 30);
+  await h.resolve(2, testPayload(31));
+  assert.equal(h.controller.getState().payload.generatedAt, 31, 'the fresh quiet read still lands');
+  assert.equal(h.controller.getState().error, '');
+  assert.equal(h.calls.length, 3, 'nothing else is queued');
 });
 
 test('controller: stop aborts fetches, clears follow-up timers and can restart for StrictMode', async () => {

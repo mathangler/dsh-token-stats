@@ -3,6 +3,10 @@
 Token usage statistics for DeepSeek Harness: a **Usage** entry in the left sidebar
 opens a standalone main-area page, and the same panel is also available in Settings.
 
+Version 0.13.1 fixes hover positioning: tooltips on KPI cards and chart targets now
+follow the pointer after entry (with a small movement threshold) instead of staying
+pinned to the target's first edge.
+
 Version 0.13.0 focuses on usability and maintainability: the main-page overview cards
 use a responsive 3×2 grid, a sticky metric/model filter bar and browser-local view
 preferences arrive, token KPIs and charts can be scoped to selected models while the
@@ -104,7 +108,7 @@ Configure the Host row in the profile's `cordis.patch.yml`:
 
 ## Install and compatibility
 
-Requires Node.js 20 or newer. Release 0.13.0 supports the two current DSH release
+Requires Node.js 20 or newer. Release 0.13.1 supports the two current DSH release
 channels: npm `latest` `0.4.0-rc.2` and `alpha` `0.4.1-alpha.1`; older versions are not
 promised. `engines.dsh` is still intentionally not declared, so a version declaration
 never blocks installation or loading; optional services use capability detection and

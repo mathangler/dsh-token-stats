@@ -3302,3 +3302,42 @@ test('exact-value cards are focusable and weekly labels stop at today', () => {
   legendButtons[0].props.onClick();
   assert.deepEqual(toggled, ['p/a']);
 });
+
+test('hover tooltips follow the pointer across KPI and chart targets', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const today = '2026-01-10';
+  const payload = {
+    generatedAt: 0, today,
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [10, 0, 0, 0] }],
+    days: [{ d: today, b: [10, 0, 0, 0], m: [[0, 10, 0, 0, 0]] }],
+    range: { first: today, last: today },
+  };
+  const model = __test.prepare(payload);
+
+  const card = __test.components.Card({ label: t('statLifetime'), value: '10', title: '10 tokens' });
+  assert.equal(typeof card.props.onMouseEnter, 'function');
+  assert.equal(typeof card.props.onMouseMove, 'function', 'cards track the pointer after entering at an edge');
+  assert.equal(typeof card.props.onFocus, 'function');
+
+  const heat = collectAll(__test.components.HeatGrid({ t, model, metric: 'all', today }))
+    .find((node) => node.props['data-dts-idx'] !== undefined && node.props['data-future'] !== '1');
+  assert.equal(typeof heat.props.onMouseMove, 'function', 'a heatmap cell follows the pointer inside the cell');
+  const week = collectAll(__test.components.WeeklyPlot({ t, model, metric: 'all', today }))
+    .find((node) => node.props['data-dts-week'] !== undefined);
+  assert.equal(typeof week.props.onMouseMove, 'function', 'a weekly hit column follows the pointer');
+  const trend = collectAll(__test.components.TrendPlot({ t, model, metric: 'all', days: [today] }))
+    .find((node) => node.props['data-dts-bucket'] !== undefined);
+  assert.equal(typeof trend.props.onMouseMove, 'function', 'a trend bucket follows the pointer');
+  const donut = __test.components.DonutChart({ t, model, metric: 'all', days: [today] });
+  const slice = collectAll(donut).find((node) => typeof node.props.className === 'string' && node.props.className.includes('dts-donut-slice'));
+  assert.equal(typeof slice.props.onMouseMove, 'function', 'a donut slice follows the pointer');
+
+  // Every tooltip wrapper forwards the stable tracker, not just a fresh show handler.
+  const source = readFileSync(join(root, 'lib', 'client.js'), 'utf8');
+  assert.equal((source.match(/onMove: tip\.move/g) || []).length, 3, 'heatmap, weekly and trend wrappers forward tip.move');
+  assert.ok(source.includes('onMouseMove: move,'), 'cards use the same tracker');
+  assert.ok(source.includes('Math.abs(event.clientX - previous.anchor.x) < 6'), 'pointer movement is coalesced below a small threshold');
+  assert.ok(source.includes('if (previous === null || previous.size === undefined) return previous;'), 'movement is ignored until a tooltip exists with a measured/estimated box');
+});

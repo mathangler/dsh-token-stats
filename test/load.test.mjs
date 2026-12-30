@@ -3147,11 +3147,14 @@ test('the panel scopes token figures by model while efficiency stays global', ()
   }
   const filterbar = nodes.find((node) => typeof node.props.className === 'string' && node.props.className.split(' ').includes('dts-filterbar'));
   assert.ok(filterbar !== undefined, 'the filter bar renders above the dashboard');
-  const checkboxes = nodes.filter((node) => node.type === 'input' && node.props.type === 'checkbox');
-  assert.equal(checkboxes.length, 2);
-  assert.deepEqual(checkboxes.map((node) => node.props.checked), [true, false], 'the selected model is checked and the other is not');
-  const allModels = nodes.find((node) => node.type === 'button' && typeof node.props.className === 'string' && node.props.className.includes('dts-model-all'));
-  assert.equal(allModels.props['aria-pressed'], false);
+  const trigger = nodes.find((node) => node.type === 'button' && typeof node.props.className === 'string' && node.props.className.split(' ').includes('dts-model-trigger'));
+  assert.ok(trigger !== undefined, 'the model filter uses a controlled trigger');
+  assert.equal(trigger.props['aria-expanded'], false, 'the closed popover is not expanded');
+  assert.equal(trigger.props['aria-haspopup'], 'true');
+  assert.ok(textContent(trigger).includes('Alpha'), 'one selected model is named in the trigger');
+  assert.ok(trigger.props['aria-label'].includes('Alpha'));
+  assert.ok(!nodes.some((node) => node.type === 'details'), 'the old native details dropdown is gone');
+  assert.ok(!nodes.some((node) => node.type === testApi.components.ModelMenu), 'the panel is not rendered until opened');
   const rangeControl = nodes.find((node) => node.type === testApi.components.RangeControls);
   assert.ok(rangeControl.props.options.some((option) => option.value === 'custom'), 'model range offers a custom option');
   assert.ok(efficiency.props.rangeOptions.some((option) => option.value === 'custom'), 'efficiency range offers a custom option');
@@ -3340,4 +3343,61 @@ test('hover tooltips follow the pointer across KPI and chart targets', () => {
   assert.ok(source.includes('onMouseMove: move,'), 'cards use the same tracker');
   assert.ok(source.includes('Math.abs(event.clientX - previous.anchor.x) < 6'), 'pointer movement is coalesced below a small threshold');
   assert.ok(source.includes('if (previous === null || previous.size === undefined) return previous;'), 'movement is ignored until a tooltip exists with a measured/estimated box');
+});
+
+test('the model menu keeps selection controls open and offers select-all and only-one', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const models = [
+    { key: 'p/a', name: 'Alpha', color: 0 },
+    { key: 'p/b', name: 'Beta', color: 1 },
+    { key: 'p/c', name: 'Gamma', color: 2 },
+  ];
+  const calls = [];
+  const render = (selectedKeys) => __test.components.ModelMenu({
+    t,
+    models,
+    selectedKeys,
+    onSelectAll: () => calls.push(['all']),
+    onToggle: (key, checked) => calls.push(['toggle', key, checked]),
+    onOnly: (key) => calls.push(['only', key]),
+    onDone: () => calls.push(['done']),
+  });
+  const tree = render(['p/a']);
+  const nodes = collectAll(tree);
+  const title = nodes.find((node) => typeof node.props.className === 'string' && node.props.className.includes('dts-model-menu-title'));
+  assert.equal(textContent(title), '选择模型（1/3）');
+  const selectAll = nodes.find((node) => node.type === 'button' && typeof node.props.className === 'string' && node.props.className.includes('dts-model-selectall'));
+  assert.equal(selectAll.props.disabled, false, 'select-all is available when the selection is a subset');
+  selectAll.props.onClick();
+  const checkboxes = nodes.filter((node) => node.type === 'input' && node.props.type === 'checkbox');
+  assert.deepEqual(checkboxes.map((node) => node.props.checked), [true, false, false]);
+  checkboxes[1].props.onChange({ target: { checked: true } });
+  checkboxes[2].props.onChange({ target: { checked: false } });
+  const onlyButtons = nodes.filter((node) => node.type === 'button' && typeof node.props.className === 'string' && node.props.className.includes('dts-model-only'));
+  assert.equal(onlyButtons.length, 3);
+  assert.ok(onlyButtons[1].props['aria-label'].includes('Beta'));
+  onlyButtons[1].props.onClick();
+  const done = nodes.find((node) => node.type === 'button' && typeof node.props.className === 'string' && node.props.className.includes('dts-model-done'));
+  done.props.onClick();
+  assert.deepEqual(calls, [['all'], ['toggle', 'p/b', true], ['toggle', 'p/c', false], ['only', 'p/b'], ['done']]);
+  assert.ok(textContent(tree).includes(t('modelFilterHint')));
+
+  const allSelected = collectAll(render(null));
+  const allTitle = allSelected.find((node) => typeof node.props.className === 'string' && node.props.className.includes('dts-model-menu-title'));
+  assert.equal(textContent(allTitle), '选择模型（3/3）');
+  const allButton = allSelected.find((node) => node.type === 'button' && typeof node.props.className === 'string' && node.props.className.includes('dts-model-selectall'));
+  assert.equal(allButton.props.disabled, true, 'select-all is disabled while every model is selected');
+  assert.deepEqual(allSelected.filter((node) => node.type === 'input' && node.props.type === 'checkbox').map((node) => node.props.checked), [true, true, true]);
+
+  // The dropdown is controlled, not a native details element, and toggling a
+  // checkbox has no blur handler that could collapse it under the pointer.
+  const source = readFileSync(join(root, 'lib', 'client.js'), 'utf8');
+  assert.ok(!source.includes('relatedTarget'), 'the old details blur-close path is gone');
+  assert.ok(!source.includes('dts-model-summary'), 'the native summary styling is gone');
+  assert.ok(source.includes("document.addEventListener('mousedown', closeOutside, true)"), 'outside pointer presses close the popover');
+  assert.ok(source.includes("document.addEventListener('touchstart', closeOutside, true)"), 'outside touches close the popover');
+  assert.ok(source.includes("document.addEventListener('focusin', closeOutside, true)"), 'tabbing focus out closes the popover');
+  assert.ok(source.includes("document.addEventListener('keydown', closeOnEscape)"), 'Escape closes the popover');
+  assert.ok(source.includes('setModelMenuOpen((open) => !open)'), 'the trigger toggles the controlled popover');
 });

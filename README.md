@@ -3,6 +3,11 @@
 Token usage statistics for DeepSeek Harness: a **Usage** entry in the left sidebar
 opens a standalone main-area page, and the same panel is also available in Settings.
 
+Version 0.13.2 redesigns the model selector: a controlled popover replaces the native
+`<details>` dropdown, so toggling models no longer closes it on blur. It adds a top
+"Select all" action, per-row "Only" isolation, a bottom "Done" button, trigger summaries
+and closing via outside click, Escape or focus leaving the popover.
+
 Version 0.13.1 fixes hover positioning: tooltips on KPI cards and chart targets now
 follow the pointer after entry (with a small movement threshold) instead of staying
 pinned to the target's first edge.
@@ -39,11 +44,17 @@ that bucket is non-zero, and the label states the distinction. Usage composition
 per-turn denominators also explain when days or turns cannot be divided rather than
 treating unknown data as zero.
 
-**Model filtering** lives in the sticky control bar as a multi-select of “All models” or
-any combination (including “Other models” and “Unattributed”). When active, the six Token
-KPI cards, daily/weekly view, trend and share all cover only the selected models; the
-efficiency card remains global and explains that. Clicking a trend or share legend also
-removes that model from the filter; removing the last selected model returns to all.
+**Model filtering** lives in the sticky control bar. Its trigger says “All models” when
+unfiltered, the model name for a single selection, or “N models selected” for a subset;
+the complete list lives in the hover title and accessible name. Clicking the trigger opens
+a controlled popover with “Choose models (n/total)” and “Select all” at the top, custom
+checkboxes and an “Only” shortcut on every row, and a hint plus “Done” at the bottom.
+Toggles apply immediately and keep the popover open. It closes only via Done, the
+trigger, an outside click, focus moving out, or Escape. Removing the last selected model
+returns to all models; “Select all” restores every model and is disabled while all are
+selected. When active, the six Token KPI cards, daily/weekly view, trend and share cover
+only the selected models; the efficiency card remains global and explains that. Clicking
+a trend or share legend also removes that model from the filter.
 
 **Custom date ranges** are available in both the efficiency and model-usage range
 selectors, independently. Endpoints are inclusive, the end cannot be later than the
@@ -108,7 +119,7 @@ Configure the Host row in the profile's `cordis.patch.yml`:
 
 ## Install and compatibility
 
-Requires Node.js 20 or newer. Release 0.13.1 supports the two current DSH release
+Requires Node.js 20 or newer. Release 0.13.2 supports the two current DSH release
 channels: npm `latest` `0.4.0-rc.2` and `alpha` `0.4.1-alpha.1`; older versions are not
 promised. `engines.dsh` is still intentionally not declared, so a version declaration
 never blocks installation or loading; optional services use capability detection and

@@ -545,7 +545,7 @@ test('surfaces follow the shell settings cards through host material tokens', ()
     assert.ok(text.includes('background:var(--dts-surface-fill)'), name + ' must use the mapped shell surface: ' + text);
     assert.ok(text.includes('border-radius:var(--dsw-radius-xl)'), name + ' must use the host corner scale: ' + text);
   }
-  assert.ok(/\.dts-date\{[^}]*height:28px/.test(css), 'date inputs match the other compact controls');
+  assert.ok(/\.dts-date-trigger\{[^}]*height:28px/.test(css), 'date triggers match the other compact controls');
 });
 
 test('the type scale and radii follow host font and corner tokens', () => {
@@ -3259,16 +3259,55 @@ test('custom-range controls edit drafts and keep the applied range on errors', (
     onDraftChange: (next) => drafts.push(next),
   });
   const nodes = collectAll(tree);
-  const dates = nodes.filter((node) => node.type === 'input' && node.props.type === 'date');
+  const dates = nodes.filter((node) => node.type === __test.components.DateField);
   assert.equal(dates.length, 2);
   assert.deepEqual(dates.map((node) => node.props.value), ['2026-01-01', '2026-01-31']);
-  assert.ok(dates.every((node) => node.props.max === '2026-02-01'), 'the date picker caps the end at the Host day');
+  assert.ok(dates.every((node) => node.props.today === '2026-02-01'), 'the date picker caps the end at the Host day');
   const alert = nodes.find((node) => node.props.role === 'alert');
   assert.ok(alert !== undefined);
   assert.ok(textContent(alert).includes(t('rangeErrFuture')));
   assert.ok(textContent(alert).includes(t('rangeStill').replace('{from}', '2026-01-01').replace('{to}', '2026-01-31')));
-  dates[0].props.onChange({ target: { value: '2026-01-05' } });
+  dates[0].props.onChange('2026-01-05');
   assert.deepEqual(drafts[0], { from: '2026-01-05', to: '2026-01-31' });
+});
+
+test('date fields use the DSH-style calendar panel and menu surface', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  assert.equal(__test.formatDateDisplay('2026-01-05'), '2026/01/05');
+  assert.equal(__test.formatDateDisplay('not-a-date'), '');
+  assert.deepEqual(__test.calendarViewOf('2026-01-05', '2026-02-01'), { year: 2026, month: 0, day: 5 });
+  assert.deepEqual(__test.calendarViewOf('', '2026-02-01'), { year: 2026, month: 1, day: 1 });
+  assert.equal(__test.daysInMonth(2024, 1), 29, 'leap February');
+  assert.deepEqual(__test.shiftCalendarMonth({ year: 2026, month: 0, day: 31 }, 1), { year: 2026, month: 1, day: 28 });
+  const jan = __test.calendarRows({ year: 2026, month: 0, day: 5 });
+  assert.equal(jan.length, 5);
+  assert.equal(jan[0][0], null);
+  assert.equal(jan[0][3].iso, '2026-01-01');
+  assert.equal(jan[4][5].iso, '2026-01-31');
+  assert.equal(jan[4][6], null, 'the final week is padded to seven columns');
+  const feb = __test.calendarRows({ year: 2024, month: 1, day: 5 });
+  assert.equal(feb.flat().filter(Boolean).length, 29);
+
+  const field = __test.components.DateField({
+    t, label: t('rangeFrom'), value: '2026-01-05', today: '2026-01-10', onChange: () => {},
+  });
+  const nodes = collectAll(field);
+  const trigger = nodes.find((node) => node.type === 'button' && node.props.className === 'dts-date-trigger');
+  assert.ok(trigger !== undefined);
+  assert.ok(textContent(trigger).includes('2026/01/05'), 'the trigger uses the official slash date display');
+  assert.equal(trigger.props['aria-haspopup'], 'dialog');
+  assert.equal(trigger.props['aria-expanded'], false);
+  assert.ok(trigger.props['aria-label'].includes('2026/01/05'));
+  assert.ok(nodes.some((node) => node.type === __test.components.CalendarGlyph), 'the official calendar glyph is rendered');
+
+  const source = readFileSync(join(root, 'lib', 'client.js'), 'utf8');
+  assert.ok(source.includes('background:var(--dsw-specific-menu,var(--dsw-alias-bg-overlay))'), 'popovers use the DSH menu surface with a fallback');
+  assert.ok(source.includes('box-shadow:var(--dsw-elevation-prominent,0 4px 16px var(--dsw-alias-bg-mask-drop))'), 'popovers use the DSH prominent elevation with a fallback');
+  assert.ok(source.includes('backdrop-filter:var(--dsw-menu-backdrop-filter,none)'), 'popovers use the DSH menu blur with a fallback');
+  assert.ok(source.includes('width:232px'), 'the calendar matches the official 232px picker width');
+  assert.ok(source.includes('dts-date-cell-selected'), 'the selected day uses the DSH active-chip fill');
+  assert.ok(!source.includes("type: 'date'"), 'native browser date inputs are gone');
 });
 
 test('exact-value cards are focusable and weekly labels stop at today', () => {
@@ -3361,7 +3400,6 @@ test('the model menu keeps selection controls open and offers select-all and onl
     onSelectAll: () => calls.push(['all']),
     onToggle: (key, checked) => calls.push(['toggle', key, checked]),
     onOnly: (key) => calls.push(['only', key]),
-    onDone: () => calls.push(['done']),
   });
   const tree = render(['p/a']);
   const nodes = collectAll(tree);
@@ -3378,9 +3416,8 @@ test('the model menu keeps selection controls open and offers select-all and onl
   assert.equal(onlyButtons.length, 3);
   assert.ok(onlyButtons[1].props['aria-label'].includes('Beta'));
   onlyButtons[1].props.onClick();
-  const done = nodes.find((node) => node.type === 'button' && typeof node.props.className === 'string' && node.props.className.includes('dts-model-done'));
-  done.props.onClick();
-  assert.deepEqual(calls, [['all'], ['toggle', 'p/b', true], ['toggle', 'p/c', false], ['only', 'p/b'], ['done']]);
+  assert.equal(nodes.some((node) => typeof node.props.className === 'string' && node.props.className.includes('dts-model-done')), false, 'the redundant Done button is gone');
+  assert.deepEqual(calls, [['all'], ['toggle', 'p/b', true], ['toggle', 'p/c', false], ['only', 'p/b']]);
   assert.ok(textContent(tree).includes(t('modelFilterHint')));
 
   const allSelected = collectAll(render(null));

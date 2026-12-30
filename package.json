@@ -1,6 +1,6 @@
 {
   "name": "dsh-token-stats",
-  "version": "0.13.2",
+  "version": "0.13.3",
   "description": "Token usage statistics for DeepSeek Harness: lifetime totals, daily peak, a GitHub-style contribution heatmap, per-model daily trends and share chart, model filtering, custom ranges and an efficiency view in a left-sidebar main page and Settings.",
   "type": "module",
   "main": "lib/index.js",

@@ -3,6 +3,13 @@
 Token usage statistics for DeepSeek Harness: a **Usage** entry in the left sidebar
 opens a standalone main-area page, and the same panel is also available in Settings.
 
+Version 0.13.3 aligns the popovers and date picker with DSH's visual system: the model
+filter now uses `--dsw-specific-menu`, the shared menu blur and `--dsw-elevation-prominent`,
+and the redundant "Done" button is removed because selection applies immediately and
+outside clicks already close the popover. Custom dates no longer use the browser's native
+date control; they use the same 232px month calendar as DSH's scheduler (28px day cells,
+selected-day chip, today hairline, future days disabled, arrow-key navigation and Escape).
+
 Version 0.13.2 redesigns the model selector: a controlled popover replaces the native
 `<details>` dropdown, so toggling models no longer closes it on blur. It adds a top
 "Select all" action, per-row "Only" isolation, a bottom "Done" button, trigger summaries
@@ -48,9 +55,10 @@ treating unknown data as zero.
 unfiltered, the model name for a single selection, or “N models selected” for a subset;
 the complete list lives in the hover title and accessible name. Clicking the trigger opens
 a controlled popover with “Choose models (n/total)” and “Select all” at the top, custom
-checkboxes and an “Only” shortcut on every row, and a hint plus “Done” at the bottom.
-Toggles apply immediately and keep the popover open. It closes only via Done, the
-trigger, an outside click, focus moving out, or Escape. Removing the last selected model
+checkboxes and an “Only” shortcut on every row, and a hint at the bottom. The popover
+uses the DSH menu surface (`--dsw-specific-menu`, backdrop blur and
+`--dsw-elevation-prominent`). Toggles apply immediately and keep the popover open. It
+closes via the trigger, an outside click, focus moving out, or Escape. Removing the last selected model
 returns to all models; “Select all” restores every model and is disabled while all are
 selected. When active, the six Token KPI cards, daily/weekly view, trend and share cover
 only the selected models; the efficiency card remains global and explains that. Clicking
@@ -59,7 +67,10 @@ a trend or share legend also removes that model from the filter.
 **Custom date ranges** are available in both the efficiency and model-usage range
 selectors, independently. Endpoints are inclusive, the end cannot be later than the
 Host's `today`, the start cannot follow the end, and the span is capped at 4000 days. An
-invalid draft shows an inline message and leaves the last valid applied range in place;
+invalid draft shows an inline message and leaves the last valid applied range in place.
+Date triggers show `YYYY/MM/DD` with a calendar glyph and open a DSH-style month panel:
+232px wide, 8px padding, Monday-first, 28px cells, the selected day on the active chip
+fill, today with a hairline, future days disabled, and arrow/Enter navigation plus Escape.
 the overview cards and daily/weekly grid keep their fixed definitions.
 
 **View preferences** (metric, daily/weekly view, both ranges, custom dates, model
@@ -119,7 +130,7 @@ Configure the Host row in the profile's `cordis.patch.yml`:
 
 ## Install and compatibility
 
-Requires Node.js 20 or newer. Release 0.13.2 supports the two current DSH release
+Requires Node.js 20 or newer. Release 0.13.3 supports the two current DSH release
 channels: npm `latest` `0.4.0-rc.2` and `alpha` `0.4.1-alpha.1`; older versions are not
 promised. `engines.dsh` is still intentionally not declared, so a version declaration
 never blocks installation or loading; optional services use capability detection and

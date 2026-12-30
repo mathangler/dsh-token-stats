@@ -68,7 +68,7 @@ function makeNavRow(scans, label) {
  * @param options - optional row config handed to `apply`.
  * @returns captured module, registrations, style tags and scan counters.
  */
-function loadClient(activeLocale = 'zh', options = undefined) {
+function loadClient(activeLocale = 'zh', options = undefined, storage = undefined) {
   const scans = { subtree: 0, doc: 0 };
   const styleTags = [];
   const observers = [];
@@ -91,6 +91,7 @@ function loadClient(activeLocale = 'zh', options = undefined) {
   }
 
   const win = { __ModuleLoader__: { load: (m) => { captured = m; } } };
+  if (storage !== undefined) win.localStorage = storage;
   new Function('window', 'document', 'MutationObserver', 'setTimeout', 'clearTimeout', source)(
     win,
     doc,
@@ -142,6 +143,17 @@ function loadClient(activeLocale = 'zh', options = undefined) {
   mod.apply(ctx, options);
 
   return { mod, doc, scans, styleTags, observers, timers, fire: (records) => callback(records), registrations, localeRegisters, injected, effects, fake: (label) => makeNavRow(scans, label) };
+}
+
+/** In-memory localStorage substitute for preference tests. */
+function memoryStorage(initial = {}) {
+  const values = new Map(Object.entries(initial));
+  return {
+    getItem(key) { return values.has(key) ? values.get(key) : null; },
+    setItem(key, value) { values.set(String(key), String(value)); },
+    removeItem(key) { values.delete(key); },
+    read(key) { return values.get(key); },
+  };
 }
 
 /** Minimal deterministic timer queue for executing the controller's real timers. */
@@ -361,8 +373,14 @@ test('the main page keeps the host page column and the sticky header', () => {
     'the page column matches the host 960px pages');
   assert.ok(css.includes('.dts-page .dts-head-title{font-size:var(--dts-fs-20);line-height:var(--dts-lh-20);font-weight:500}'),
     'the page title uses the host first-level page step through the shared type scale');
-  assert.ok(css.includes('.dts-page .dts-cards{grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}'),
-    'the main page gives overview cards room for the seven-day range (four columns at 960px)');
+  assert.ok(css.includes('.dts-page .dts-cards{grid-template-columns:repeat(3,minmax(0,1fr))}'),
+    'the main page lays the six overview cards out as a balanced 3x2 grid');
+  assert.ok(css.includes('@media (max-width:720px){.dts-page .dts-cards{grid-template-columns:repeat(2,minmax(0,1fr))}}'),
+    'medium viewports step down to two columns');
+  assert.ok(css.includes('@media (max-width:480px){.dts-page .dts-cards{grid-template-columns:minmax(0,1fr)}}'),
+    'narrow viewports step down to one column');
+  assert.ok(css.includes('.dts-page .dts-topbar{position:sticky;top:0;z-index:6;background:var(--dsw-alias-bg-base)}'),
+    'the page keeps its title and filter bar visible while scrolling');
   assert.ok(css.includes('.dts-page .dts-card-sub{white-space:nowrap}'),
     'the main page subtext (seven-day range) must stay on one line');
 });
@@ -527,7 +545,7 @@ test('surfaces follow the shell settings cards through host material tokens', ()
     assert.ok(text.includes('background:var(--dts-surface-fill)'), name + ' must use the mapped shell surface: ' + text);
     assert.ok(text.includes('border-radius:var(--dsw-radius-xl)'), name + ' must use the host corner scale: ' + text);
   }
-  assert.ok(/\.dts-input\{[^}]*height:32px/.test(css), 'inputs follow the shell 32px control height');
+  assert.ok(/\.dts-date\{[^}]*height:28px/.test(css), 'date inputs match the other compact controls');
 });
 
 test('the type scale and radii follow host font and corner tokens', () => {
@@ -1429,6 +1447,15 @@ function collectAll(node, out = []) {
   return out;
 }
 
+/** Join every text child in a rendered tree. */
+function textContent(node) {
+  if (node === null || node === undefined) return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(textContent).join(' ');
+  if (typeof node !== 'object') return '';
+  return textContent(node.children);
+}
+
 /** A cell's day key from a rendered heatmap, using the key the component gave it. */
 const cellEntry = (node) => ({ key: node.props.key, on: String(node.props.className).includes('dts-cell-on') });
 
@@ -1740,7 +1767,15 @@ test('the efficiency card is a section of its own, and switches off alone', () =
 
   const shown = body(__test.createPanel({}, { translate: t, subscribeLocale: () => () => {} })());
   assert.ok(shown !== undefined, 'the panel body must render');
-  const children = shown.children.filter((child) => child !== null && child !== undefined);
+  const children = [];
+  for (const child of shown.children) {
+    if (child === null || child === undefined) continue;
+    if (child.type === 'fragment') {
+      for (const inner of child.children) if (inner !== null && inner !== undefined) children.push(inner);
+    } else {
+      children.push(child);
+    }
+  }
   const strip = children.findIndex((child) => child.type === __test.components.EfficiencySection);
   assert.ok(strip > 0, 'the card must not be the first block, saw index ' + strip);
   const isSection = (child) => child.props !== undefined && child.props !== null && child.props.className === 'dts-section';
@@ -2762,7 +2797,7 @@ test('a locale switch invalidates memoized labels', () => {
   assert.ok(source.includes('locale: localeTick'), 'charts and the efficiency card receive it');
   assert.ok(source.includes('locale: props.locale'), 'memoized wrappers pass it to their memoized plots');
   assert.ok(source.includes('}, [startInput, todayKey, weeks, model, metric, t, locale]);'), 'the heat grid recalculates month names');
-  assert.ok(source.includes('}, [model, total, todayKey, includesToday, t, locale]);'), 'efficiency notices recalc');
+  assert.ok(source.includes('}, [model, total, todayKey, includesToday, t, locale, props.modelFilterActive]);'), 'efficiency notices recalc');
   assert.ok(source.includes('}), [shown, model, metric, t, locale]);'), 'efficiency rows recalc');
   assert.ok(source.includes("}[d.granularity];"), 'the granularity label is localized at render time, not cached in derived');
   assert.ok(!source.includes('d.granularityLabel'), 'no memoized localized granularity field remains');
@@ -2808,11 +2843,11 @@ test('tooltips render through the slot document portal when one is provided', ()
   measuredNode.props.ref(fakeNode);
   assert.equal(measured, fakeNode, 'the ref still receives the mounted tooltip element');
 
-  // All four tooltip charts take Portal from props and hand it to renderTip.
-  assert.equal((source.match(/useTip\(props\.Portal\)/g) || []).length, 4,
-    'all four tooltip charts pass their Portal through useTip');
-  assert.equal((source.match(/renderTip\(tip\.tip, tip\.measure, tip\.portal\)/g) || []).length, 2,
-    'both chart tooltip outlets forward the portal');
+  // Four chart wrappers and the exact-value cards all take Portal from props.
+  assert.equal((source.match(/useTip\(props\.Portal\)/g) || []).length, 5,
+    'all tooltip surfaces pass their Portal through useTip');
+  assert.equal((source.match(/renderTip\(tip\.tip, tip\.measure, tip\.portal\)/g) || []).length, 3,
+    'every tooltip outlet forwards the portal');
 
   const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
   const today = '2025-03-05';
@@ -2957,4 +2992,313 @@ test('the segmented control follows host tablist keyboard semantics', () => {
   const focusResult = press(options, 'b', 'ArrowRight', focusHost);
   assert.deepEqual(focusResult.calls, ['d']);
   assert.deepEqual(focused, ['d'], 'focus moves to the newly selected tab');
+});
+
+test('view preferences round-trip through versioned storage and fall back safely', () => {
+  const { __test } = loadClient().mod;
+  const store = memoryStorage();
+  const defaults = {
+    metric: 'all', view: 'daily', preset: '30', effPreset: 'today',
+    customModel: { from: '', to: '' }, customEff: { from: '', to: '' }, models: null,
+  };
+  assert.deepEqual(__test.defaultPreferences(), defaults);
+  const requested = {
+    metric: 'output', view: 'weekly', preset: 'custom', effPreset: '90',
+    customModel: { from: '2026-01-01', to: '2026-01-31' },
+    customEff: { from: '2026-01-02', to: '2026-01-02' },
+    models: ['p/b', 'p/a', 'p/b'],
+  };
+  assert.equal(__test.savePreferences(requested, store), true);
+  const raw = JSON.parse(store.read(__test.PREF_STORAGE_KEY));
+  assert.equal(raw.version, __test.PREF_VERSION);
+  assert.deepEqual(raw.models, ['p/b', 'p/a'], 'model keys are de-duplicated in their selected order');
+  assert.deepEqual(__test.readPreferences(store), Object.assign({}, requested, { models: ['p/b', 'p/a'] }));
+
+  store.setItem(__test.PREF_STORAGE_KEY, '{broken');
+  assert.deepEqual(__test.readPreferences(store), defaults, 'invalid JSON falls back to defaults');
+  store.setItem(__test.PREF_STORAGE_KEY, JSON.stringify({ version: 99, metric: 'output' }));
+  assert.deepEqual(__test.readPreferences(store), defaults, 'an unknown preference version is ignored');
+
+  const invalid = __test.sanitizePreferences({
+    version: 1, metric: 'cacheRead', view: 'weekly', preset: 'custom', effPreset: 'custom',
+    customModel: { from: '2026-02-01', to: '2026-01-01' },
+    customEff: { from: '', to: '' }, models: [],
+  });
+  assert.equal(invalid.metric, 'cacheRead', 'a valid metric survives');
+  assert.equal(invalid.view, 'weekly', 'a valid view survives');
+  assert.equal(invalid.preset, '30', 'an inverted custom range falls back to the model default');
+  assert.equal(invalid.effPreset, 'today', 'a missing custom range falls back to the efficiency default');
+  assert.equal(invalid.models, null, 'an empty model selection means all models');
+
+  const overlong = __test.sanitizePreferences({
+    version: 1, preset: 'custom', customModel: { from: '2010-01-01', to: '2026-01-01' },
+  });
+  assert.equal(overlong.preset, '30', 'a range over the calendar guard is rejected');
+  const blocked = {
+    getItem() { throw new Error('blocked'); },
+    setItem() { throw new Error('blocked'); },
+  };
+  assert.deepEqual(__test.readPreferences(blocked), defaults, 'blocked storage never breaks the panel');
+  assert.equal(__test.savePreferences(requested, blocked), false, 'blocked writes fail quietly');
+});
+
+test('model selection helpers scope token data and preserve colors', () => {
+  const { __test } = loadClient().mod;
+  const payload = {
+    generatedAt: 0,
+    today: '2026-01-10',
+    scope: { sessions: 2, failed: 0, retired: 0, seeded: 0 },
+    models: [
+      { key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [10, 1, 5, 0] },
+      { key: 'p/b', provider: 'p', model: 'b', name: 'Beta', buckets: [6, 0, 3, 0] },
+    ],
+    days: [
+      { d: '2026-01-09', b: [12, 1, 6, 0], m: [[0, 10, 1, 5, 0], [1, 2, 0, 1, 0]] },
+      { d: '2026-01-10', b: [4, 0, 2, 0], m: [[1, 4, 0, 2, 0]] },
+    ],
+    range: { first: '2026-01-09', last: '2026-01-10' },
+  };
+  const prepared = __test.prepare(payload);
+  const colored = __test.colorModel(prepared, __test.assignModelColors(prepared.models.map((entry) => entry.key)));
+  const keys = ['p/a', 'p/b', 'p/c'];
+  assert.deepEqual(__test.normalizeModelSelection(['p/b', 'p/a'], keys), ['p/a', 'p/b'], 'selection follows payload order');
+  assert.equal(__test.normalizeModelSelection(['p/a', 'p/b', 'p/c'], keys), null, 'selecting everything means all models');
+  assert.equal(__test.normalizeModelSelection(['missing'], keys), null, 'only vanished models means all models');
+  assert.deepEqual(__test.nextModelSelection(null, keys, 'p/b', false), ['p/a', 'p/c'], 'unchecking one from all leaves the rest selected');
+  assert.deepEqual(__test.nextModelSelection(['p/a'], keys, 'p/c', true), ['p/a', 'p/c']);
+  assert.deepEqual(__test.nextModelSelection(['p/a', 'p/c'], keys, 'p/b', true), null, 'checking the last missing model returns to all');
+  assert.equal(__test.nextModelSelection(['p/a'], keys, 'p/a', false), null, 'unchecking the last model returns to all');
+
+  const filtered = __test.filterModelByKeys(colored, ['p/b']);
+  assert.equal(filtered.models.length, 1);
+  assert.equal(filtered.models[0].key, 'p/b');
+  assert.equal(filtered.models[0].color, colored.models[1].color, 'filtering keeps the stable color slot');
+  assert.deepEqual(filtered.byDay.get('2026-01-09').b, [2, 0, 1, 0], 'day totals follow the selected model only');
+  assert.deepEqual(filtered.byDay.get('2026-01-09').m.get(0), [2, 0, 1, 0], 'the model map is re-indexed for the charts');
+  assert.equal(filtered.byDay.get('2026-01-09').m.size, 1);
+  assert.deepEqual(filtered.byDay.get('2026-01-10').b, [4, 0, 2, 0]);
+  assert.equal(__test.activeDaysFor(filtered, 'all'), 2);
+  assert.equal(__test.filterModelByKeys(colored, null), colored, 'no filter returns the same prepared model');
+  assert.equal(__test.filterModelByKeys(colored, ['missing']), colored, 'an empty intersection falls back to all');
+  assert.equal(colored.models.length, 2, 'the source model is never mutated');
+  assert.deepEqual(colored.byDay.get('2026-01-09').b, [12, 1, 6, 0]);
+});
+
+test('custom ranges validate against the Host day and fall back safely', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const empty = __test.prepare({ models: [], days: [], range: { first: null, last: null } });
+  assert.equal(__test.customRangeIssue('2026-01-01', '2026-01-31', '2026-02-01'), '');
+  assert.equal(__test.customRangeIssue('', '2026-01-31', '2026-02-01'), 'incomplete');
+  assert.equal(__test.customRangeIssue('2026-02-01', '2026-01-31', '2026-02-01'), 'order');
+  assert.equal(__test.customRangeIssue('2026-01-01', '2026-02-02', '2026-02-01'), 'future');
+  assert.equal(__test.customRangeIssue('2010-01-01', '2026-01-01', '2026-01-02'), 'tooLong');
+  assert.equal(__test.customRangeMessage('future', t), __test.ZH.rangeErrFuture);
+  assert.deepEqual(__test.effectiveCustomRange({ from: '2026-01-01', to: '2026-01-31' }, '2026-02-01'),
+    { from: '2026-01-01', to: '2026-01-31' });
+  assert.equal(__test.effectiveCustomRange({ from: '2026-02-01', to: '2026-01-31' }, '2026-02-01'), null);
+  assert.deepEqual(__test.presetRange('custom', empty, '2026-02-01', { from: '2026-01-01', to: '2026-01-03' }),
+    { from: '2026-01-01', to: '2026-01-03' });
+  assert.deepEqual(__test.presetRange('custom', empty, '2026-02-01', { from: '2026-01-01', to: '2026-02-05' }),
+    { from: '2026-01-03', to: '2026-02-01' }, 'an invalid in-memory custom range gets the last-30-days fallback');
+  assert.deepEqual(__test.clampRangeToToday({ from: '2026-01-01', to: '2026-03-01' }, '2026-02-01'),
+    { from: '2026-01-01', to: '2026-02-01' });
+});
+
+test('the panel scopes token figures by model while efficiency stays global', () => {
+  const base = loadClient();
+  const __test = base.mod.__test;
+  const payload = {
+    generatedAt: 0, today: '2026-01-10',
+    scope: { sessions: 2, failed: 0, retired: 0, seeded: 0 },
+    models: [
+      { key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [10, 0, 0, 0] },
+      { key: 'p/b', provider: 'p', model: 'b', name: 'Beta', buckets: [5, 0, 0, 0] },
+    ],
+    days: [{ d: '2026-01-10', b: [15, 0, 0, 0], m: [[0, 10, 0, 0, 0], [1, 5, 0, 0, 0]], s: { turns: 2, steps: 4, toolMs: 1000, llmMs: 2000, open: 0 } }],
+    range: { first: '2026-01-10', last: '2026-01-10' },
+  };
+  const store = memoryStorage();
+  store.setItem(__test.PREF_STORAGE_KEY, JSON.stringify({
+    version: __test.PREF_VERSION, metric: 'all', view: 'daily', preset: '30', effPreset: 'today',
+    customModel: { from: '', to: '' }, customEff: { from: '', to: '' }, models: ['p/a'],
+  }));
+  const loaded = loadClient('zh', undefined, store);
+  const testApi = loaded.mod.__test;
+  const translate = (key) => (testApi.ZH[key] === undefined ? key : testApi.ZH[key]);
+  testApi.seedPayload(payload);
+  const Panel = testApi.createPanel({}, { translate, subscribeLocale: () => () => {} });
+  const tree = Panel();
+  const nodes = collectAll(tree);
+  const cards = nodes.filter((node) => node.type === testApi.components.Card);
+  const lifetime = cards.find((node) => node.props.label === testApi.ZH.statLifetime);
+  assert.ok(lifetime !== undefined, 'the lifetime card renders');
+  assert.equal(lifetime.props.value, testApi.formatUnits(10, translate), 'the KPI covers only the selected model');
+  assert.equal(lifetime.props.title, testApi.formatFull(10, 'zh-CN') + ' tokens');
+  const efficiency = nodes.find((node) => node.type === testApi.components.EfficiencySection);
+  assert.equal(efficiency.props.modelFilterActive, true, 'the efficiency card is told that a model filter is active');
+  assert.equal(efficiency.props.model.models.length, 2, 'efficiency still receives the full model set');
+  assert.deepEqual(efficiency.props.model.byDay.get('2026-01-10').b, [15, 0, 0, 0], 'efficiency tokens stay unfiltered');
+  for (const component of [testApi.components.Heatmap, testApi.components.TrendChart, testApi.components.DonutChart]) {
+    const node = nodes.find((candidate) => candidate.type === component);
+    assert.ok(node !== undefined, 'chart renders');
+    assert.equal(node.props.model.models.length, 1, 'the chart only sees the selected model');
+    assert.equal(node.props.model.models[0].key, 'p/a');
+  }
+  const filterbar = nodes.find((node) => typeof node.props.className === 'string' && node.props.className.split(' ').includes('dts-filterbar'));
+  assert.ok(filterbar !== undefined, 'the filter bar renders above the dashboard');
+  const checkboxes = nodes.filter((node) => node.type === 'input' && node.props.type === 'checkbox');
+  assert.equal(checkboxes.length, 2);
+  assert.deepEqual(checkboxes.map((node) => node.props.checked), [true, false], 'the selected model is checked and the other is not');
+  const allModels = nodes.find((node) => node.type === 'button' && typeof node.props.className === 'string' && node.props.className.includes('dts-model-all'));
+  assert.equal(allModels.props['aria-pressed'], false);
+  const rangeControl = nodes.find((node) => node.type === testApi.components.RangeControls);
+  assert.ok(rangeControl.props.options.some((option) => option.value === 'custom'), 'model range offers a custom option');
+  assert.ok(efficiency.props.rangeOptions.some((option) => option.value === 'custom'), 'efficiency range offers a custom option');
+  const legendButton = nodes.find((node) => node.type === 'button' && typeof node.props.className === 'string' && node.props.className.includes('dts-legend-btn'));
+  assert.ok(legendButton !== undefined, 'the trend legend is a filter button');
+  assert.equal(typeof legendButton.props.onClick, 'function');
+  assert.ok(legendButton.props['aria-label'].includes('Alpha'));
+});
+
+test('a stored custom range renders its dates and the efficiency scope note', () => {
+  const base = loadClient();
+  const __test = base.mod.__test;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const payload = {
+    generatedAt: 0, today: '2026-01-10',
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [15, 0, 0, 0] }],
+    days: [
+      { d: '2026-01-09', b: [10, 0, 0, 0], m: [[0, 10, 0, 0, 0]], s: { turns: 1, steps: 2, toolMs: 1000, llmMs: 2000, open: 0 } },
+      { d: '2026-01-10', b: [5, 0, 0, 0], m: [[0, 5, 0, 0, 0]], s: { turns: 1, steps: 2, toolMs: 500, llmMs: 500, open: 0 } },
+    ],
+    range: { first: '2026-01-09', last: '2026-01-10' },
+  };
+  const store = memoryStorage();
+  store.setItem(__test.PREF_STORAGE_KEY, JSON.stringify({
+    version: __test.PREF_VERSION, metric: 'all', view: 'daily', preset: 'custom', effPreset: 'custom',
+    customModel: { from: '2026-01-09', to: '2026-01-10' }, customEff: { from: '2026-01-10', to: '2026-01-10' }, models: null,
+  }));
+  const loaded = loadClient('zh', undefined, store);
+  const testApi = loaded.mod.__test;
+  const translate = (key) => (testApi.ZH[key] === undefined ? key : testApi.ZH[key]);
+  testApi.seedPayload(payload);
+  const Panel = testApi.createPanel({}, { translate, subscribeLocale: () => () => {} });
+  const nodes = collectAll(Panel());
+  const rangeControl = nodes.find((node) => node.type === testApi.components.RangeControls);
+  assert.equal(rangeControl.props.value, 'custom');
+  assert.deepEqual(rangeControl.props.draft, { from: '2026-01-09', to: '2026-01-10' });
+  assert.deepEqual(rangeControl.props.applied, { from: '2026-01-09', to: '2026-01-10' });
+  assert.ok(textContent(Panel()).includes('2026-01-09 → 2026-01-10'));
+
+  const fullModel = testApi.prepare(payload);
+  const efficiencyTree = testApi.components.EfficiencySection({
+    t: translate,
+    model: fullModel,
+    metric: 'all',
+    preset: 'custom',
+    onPreset: () => {},
+    rangeOptions: [
+      { value: 'today', label: translate('rangeToday') },
+      { value: 'custom', label: translate('rangeCustom') },
+    ],
+    today: '2026-01-10',
+    customRange: { from: '2026-01-10', to: '2026-01-10' },
+    customDraft: { from: '2026-01-10', to: '2026-01-10' },
+    customError: '',
+    onCustomDraft: () => {},
+    modelFilterActive: true,
+  });
+  const efficiencyNodes = collectAll(efficiencyTree);
+  const efficiencyRange = efficiencyNodes.find((node) => node.type === testApi.components.RangeControls);
+  assert.equal(efficiencyRange.props.value, 'custom');
+  assert.deepEqual(efficiencyRange.props.draft, { from: '2026-01-10', to: '2026-01-10' });
+  assert.deepEqual(efficiencyRange.props.applied, { from: '2026-01-10', to: '2026-01-10' });
+  const efficiencyText = textContent(efficiencyTree);
+  assert.ok(efficiencyText.includes(testApi.ZH.effModelScope), 'the efficiency card explains that it ignores the model filter');
+  assert.ok(efficiencyText.includes('2026-01-10 → 2026-01-10'), 'the efficiency scope names its range');
+});
+
+test('an empty history renders an explanatory empty state without dashboard controls', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  __test.seedPayload({
+    generatedAt: 0, today: '2026-01-10',
+    scope: { sessions: 0, failed: 0, retired: 0, seeded: 0 },
+    models: [], days: [], range: { first: null, last: null },
+  });
+  const Panel = __test.createPanel({}, { translate: t, subscribeLocale: () => () => {} });
+  const tree = Panel();
+  const nodes = collectAll(tree);
+  const empty = nodes.find((node) => typeof node.props.className === 'string' && node.props.className.split(' ').includes('dts-empty'));
+  assert.ok(empty !== undefined, 'the empty panel explains itself');
+  assert.ok(textContent(empty).includes(__test.ZH.emptyTitle));
+  assert.ok(textContent(empty).includes(__test.ZH.emptyBody));
+  assert.equal(nodes.filter((node) => node.type === __test.components.Card).length, 0, 'no zero-valued cards');
+  assert.ok(!nodes.some((node) => typeof node.props.className === 'string' && node.props.className.split(' ').includes('dts-filterbar')), 'no filters over empty data');
+});
+
+test('custom-range controls edit drafts and keep the applied range on errors', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const drafts = [];
+  const tree = __test.components.RangeControls({
+    t,
+    ariaLabel: t('range'),
+    options: [{ value: '7', label: t('range7') }, { value: 'custom', label: t('rangeCustom') }],
+    value: 'custom',
+    onChange: () => {},
+    today: '2026-02-01',
+    draft: { from: '2026-01-01', to: '2026-01-31' },
+    error: __test.customRangeMessage('future', t),
+    applied: { from: '2026-01-01', to: '2026-01-31' },
+    onDraftChange: (next) => drafts.push(next),
+  });
+  const nodes = collectAll(tree);
+  const dates = nodes.filter((node) => node.type === 'input' && node.props.type === 'date');
+  assert.equal(dates.length, 2);
+  assert.deepEqual(dates.map((node) => node.props.value), ['2026-01-01', '2026-01-31']);
+  assert.ok(dates.every((node) => node.props.max === '2026-02-01'), 'the date picker caps the end at the Host day');
+  const alert = nodes.find((node) => node.props.role === 'alert');
+  assert.ok(alert !== undefined);
+  assert.ok(textContent(alert).includes(t('rangeErrFuture')));
+  assert.ok(textContent(alert).includes(t('rangeStill').replace('{from}', '2026-01-01').replace('{to}', '2026-01-31')));
+  dates[0].props.onChange({ target: { value: '2026-01-05' } });
+  assert.deepEqual(drafts[0], { from: '2026-01-05', to: '2026-01-31' });
+});
+
+test('exact-value cards are focusable and weekly labels stop at today', () => {
+  const { __test } = loadClient().mod;
+  const t = (key) => (__test.ZH[key] === undefined ? key : __test.ZH[key]);
+  const card = __test.components.Card({ label: t('statLifetime'), value: '1.2K', title: '1,234 tokens' });
+  assert.equal(card.props.role, 'group');
+  assert.equal(card.props.tabIndex, 0);
+  assert.ok(card.props['aria-label'].includes('1,234 tokens'), 'the exact count is in the accessible name');
+  assert.equal(typeof card.props.onFocus, 'function');
+  assert.equal(typeof card.props.onClick, 'function');
+
+  const today = '2026-12-30';
+  const payload = {
+    generatedAt: 0, today,
+    scope: { sessions: 1, failed: 0, retired: 0, seeded: 0 },
+    models: [{ key: 'p/a', provider: 'p', model: 'a', name: 'Alpha', buckets: [10, 0, 0, 0] }],
+    days: [{ d: today, b: [10, 0, 0, 0], m: [[0, 10, 0, 0, 0]] }],
+    range: { first: today, last: today },
+  };
+  const model = __test.prepare(payload);
+  const weekly = __test.components.WeeklyPlot({ t, model, metric: 'all', today });
+  const hits = collectAll(weekly).filter((node) => node.props['data-dts-week'] !== undefined);
+  const last = hits[hits.length - 1];
+  assert.ok(last.props['aria-label'].startsWith('2026-12-28 → 2026-12-30'), 'the current week ends on the Host day, saw ' + last.props['aria-label']);
+  assert.ok(!last.props['aria-label'].includes('2027-01-03'), 'future days are not named in the label');
+
+  const toggled = [];
+  const donut = __test.components.DonutChart({
+    t, model, metric: 'all', days: [today], onToggleModel: (key) => toggled.push(key),
+  });
+  const legendButtons = collectAll(donut).filter((node) => node.type === 'button' && typeof node.props.className === 'string' && node.props.className.includes('dts-legend-btn'));
+  assert.equal(legendButtons.length, 1);
+  legendButtons[0].props.onClick();
+  assert.deepEqual(toggled, ['p/a']);
 });

@@ -3,21 +3,20 @@
 Token usage statistics for DeepSeek Harness: a **Usage** entry in the left sidebar
 opens a standalone main-area page, and the same panel is also available in Settings.
 
-Version 0.12.2 builds on the 0.12.1 alignment with DSH 0.4.1-alpha.1 and fixes
-correctness, durability and performance issues: a stale projection checkpoint no longer
-hides newer log usage, concurrent cold loads share one read, `retainSessions: false`
-excludes existing tombstones, and failed re-reads keep their last contribution in the
-rollup. The rollup lock no longer steals from a live owner, an in-flight store switch
-cannot hide later revisions, and unchanged scans skip full rollup serialization. It adds
-no chart or entry point and does not change the package's Node or dependency
-requirements. `engines.dsh` is intentionally not declared, so a future DSH upgrade never
-blocks loading the plugin.
+Version 0.13.0 focuses on usability and maintainability: the main-page overview cards
+use a responsive 3×2 grid, a sticky metric/model filter bar and browser-local view
+preferences arrive, token KPIs and charts can be scoped to selected models while the
+efficiency card stays global and says so, and the efficiency/model ranges accept custom
+dates. Exact values gain keyboard, touch and screen-reader access, plus an explanatory
+empty state and small UI fixes. On the Host side, folding, payload construction and the
+SSE hub now live in dedicated ESM modules while `host-core.js` keeps its existing
+exports.
 
 ## What it shows
 
 | Block | What it is |
 |---|---|
-| Dashboard | Six figures: lifetime tokens, peak day (with its date), today, last 7 days, daily average (per active day), and the cache-read share of all tokens |
+| Dashboard | Six figures: lifetime tokens, peak day (with its date), today, last 7 days, daily average (per active day), and the cache-read share of all tokens. The main page uses 3×2 on wide screens, two columns at medium widths, and one column when narrow |
 | Daily and Weekly | A GitHub-style contribution heatmap and a bar per week over the same block. The whole-week window adapts to the available width; the daily view uses 26px cells with 3px gaps, centres the grid, and keeps a dashed slot for future days |
 | Efficiency | Turns, steps, model/tool wall time, usage per turn, and time per turn over its own range (default: today; 7 days, 30 days, 90 days, this year, and all time are also available). It presents four summary figures, model-vs-tool and token-composition bars, and a collapsible daily table |
 | Trend and Share | A smooth line per model and a ring with a named legend for the selected range. Axis granularity follows the range: day up to a month, week up to six months, month up to two years, year beyond |
@@ -35,6 +34,23 @@ independent of the metric selected at the top; a cache-write segment appears onl
 that bucket is non-zero, and the label states the distinction. Usage composition and
 per-turn denominators also explain when days or turns cannot be divided rather than
 treating unknown data as zero.
+
+**Model filtering** lives in the sticky control bar as a multi-select of “All models” or
+any combination (including “Other models” and “Unattributed”). When active, the six Token
+KPI cards, daily/weekly view, trend and share all cover only the selected models; the
+efficiency card remains global and explains that. Clicking a trend or share legend also
+removes that model from the filter; removing the last selected model returns to all.
+
+**Custom date ranges** are available in both the efficiency and model-usage range
+selectors, independently. Endpoints are inclusive, the end cannot be later than the
+Host's `today`, the start cannot follow the end, and the span is capped at 4000 days. An
+invalid draft shows an inline message and leaves the last valid applied range in place;
+the overview cards and daily/weekly grid keep their fixed definitions.
+
+**View preferences** (metric, daily/weekly view, both ranges, custom dates, model
+filter) are stored in browser `localStorage` under `dsh-token-stats.preferences` with a
+version number, shared by the main page and Settings, and never uploaded. History paging
+position is not stored; malformed or blocked storage falls back to defaults.
 
 * **Total** — uncached input + output + cache read + cache write, matching the
   provider's `totalTokens`.
@@ -62,6 +78,11 @@ counts only sessions present in the current session listing, so totals can fall 
 sessions are archived or removed. `showEfficiency: false` hides only the efficiency
 card and leaves every other chart in place.
 
+The main page keeps its title, metric switch and model filter visible while scrolling;
+Settings uses the same panel and data without the sticky behaviour. Overview cards expose
+their exact value on hover, keyboard focus and touch, and carry it in the accessible
+name. An explanatory empty state appears when there is no usage at all.
+
 Configure the Host row in the profile's `cordis.patch.yml`:
 
 ```yaml
@@ -78,16 +99,16 @@ Configure the Host row in the profile's `cordis.patch.yml`:
 |---|---|---|
 | `maxModels` | `8` | Number of models that keep their own slice; must be between 1 and 8. The tail becomes "Other models" |
 | `retainSessions` | `true` | Keep contribution from sessions no longer in the current listing. `false` limits the totals to currently listed sessions and excludes existing deleted-session tombstones from the payload |
-| `showEfficiency` | `true` | Set to `false` to remove the efficiency card only. On current DSH the config field is injected through the slot's `hooks` compartment; older hosts fall back to reading the synced Config ref. A runtime change reaches the next render without remounting |
+| `showEfficiency` | `true` | Set to `false` to remove the efficiency card only. Current DSH injects the config field through the slot's `hooks` compartment; a plain boolean config is also read. A runtime change reaches the next render without remounting |
 | `sidebarOrder` | `50` | Left-sidebar row order. Does not move the Settings section. Reload or restart `dsh web` after editing |
 
 ## Install and compatibility
 
-Requires Node.js 20 or newer. Release 0.12.2 is built and tested against DSH
-`0.4.1-alpha.1` (0.12.1 and 0.12.0 were verified against earlier alpha and rc builds). `engines.dsh` is
-intentionally not declared: the plugin uses optional service reads and fallbacks, so a
-future DSH version does not get refused at load time. Other DSH versions should still
-be treated as untested.
+Requires Node.js 20 or newer. Release 0.13.0 supports the two current DSH release
+channels: npm `latest` `0.4.0-rc.2` and `alpha` `0.4.1-alpha.1`; older versions are not
+promised. `engines.dsh` is still intentionally not declared, so a version declaration
+never blocks installation or loading; optional services use capability detection and
+fallbacks. DSH releases outside the verified channels should be treated as untested.
 
 ```bash
 dsh plugin --profile web add github:mathangler/dsh-token-stats
@@ -371,18 +392,28 @@ history of already-deleted sessions to survive disk loss or manual cleanup.
 
 ```bash
 # Point DSH_HOME at a scratch directory so default-path tests never touch your real data.
-DSH_HOME="$(mktemp -d)" node --test --test-isolation=none "test/*.test.mjs"
+npm test
+# Fast client contract/component checks only.
+npm run test:fast
+# Route or host-core suites separately.
+npm run test:route
+npm run test:host
 ```
 
 The suite has `load` tests (bundle contract, slots, styles, rendered components,
-accessibility, pure helpers, and the refresh controller), `route` tests (trust fence,
-wire errors, envelopes, SSE lifecycle), and `host-core` tests (folding, payload,
-incremental scans, foreground/background scheduling, rollup migration/merging and
-logging). A cross-check against the platform's own `deriveTurnTokenUsage()` runs over
-the local logs and the installed `dsh-token-meter`; it is skipped only when no local
-DSH logs or deriver are available. The repository does not currently include CI, a
-CHANGELOG, a lockfile, or a declared `engines.dsh` range; test results in release notes
-come from local runs with the versions reported there.
+accessibility, preferences/filters/ranges, pure helpers and the refresh controller),
+`route` tests (trust fence, wire errors, envelopes, SSE lifecycle), and `host-core` tests
+(folding, payload, incremental scans, foreground/background scheduling, rollup
+migration/merging and logging). A cross-check against the platform's own
+`deriveTurnTokenUsage()` runs over the local logs and the installed `dsh-token-meter`;
+it is skipped only when no local DSH logs or deriver are available. The repository does
+not currently include a CI workflow, CHANGELOG, lockfile or declared `engines.dsh`
+range.
+
+Code layout: `lib/index.js` is the Host route adapter; `lib/fold.js` owns pure folding and
+reconciliation; `lib/payload.js` builds the wire payload; `lib/event-hub.js` manages SSE
+connections; `lib/host-core.js` keeps the rollup, incremental scan, scheduling and
+compatible exports; `lib/client.js` is the browser half (still one classic script).
 
 ## License
 

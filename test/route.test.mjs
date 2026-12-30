@@ -85,7 +85,12 @@ function mount(config, options = {}) {
     },
     webServer: { register: (route) => { routes.push(route); return () => {}; } },
   };
-  apply(ctx, config);
+  // Production uses the 700ms quiet window. Event tests only need to observe that
+  // the window coalesces, so a small override keeps this file fast and deterministic.
+  const effectiveConfig = config !== null && typeof config === 'object'
+    ? Object.assign({ changeDebounceMs: 5 }, config)
+    : config;
+  apply(ctx, effectiveConfig);
   return {
     route: routes[0],
     warmups,
@@ -367,10 +372,10 @@ test('a settlement with no panel attached starts no scan', async () => {
     readSession: async () => ({ session: {}, inheritedEventCount: 0, events: [] }),
   };
   const mounted = mount({ sessionQuery, cachePath: null, aggregateTtlMs: 0 }, { projections });
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  await new Promise((resolve) => setTimeout(resolve, 50));
   const before = listings;
   listener({ id: 'panel-test' }, 'tokenUsage', { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 1 }, 1);
-  await new Promise((resolve) => setTimeout(resolve, 1100));
+  await new Promise((resolve) => setTimeout(resolve, 60));
   assert.equal(listings, before, 'no panel is attached, so the settlement must not scan');
 
   // Attach one panel to the push channel.
@@ -384,7 +389,7 @@ test('a settlement with no panel attached starts no scan', async () => {
   };
   await mounted.route.handler({ method: 'GET', url: CHANNEL + '/events', headers: {}, on: () => {} }, res);
   listener({ id: 'panel-test' }, 'tokenUsage', { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 2 }, 2);
-  await new Promise((resolve) => setTimeout(resolve, 1300));
+  await new Promise((resolve) => setTimeout(resolve, 100));
   assert.ok(listings > before, 'with a panel attached the settlement scans');
   assert.ok(frames.some((frame) => frame.startsWith('event: changed')), 'and the panel is told');
   mounted.dispose();
@@ -413,7 +418,7 @@ test('a recorded settlement is pushed to an open panel, other units are not', as
   const mounted = mount({ sessionQuery, cachePath: null, aggregateTtlMs: 60_000 }, { projections });
   // Let the eager warm-up scan finish before attaching a stream, so the only frame
   // this test counts is the one caused by the recorded settlement below.
-  await new Promise((resolve) => setTimeout(resolve, 80));
+  await new Promise((resolve) => setTimeout(resolve, 60));
   const frames = [];
   const res = {
     statusCode: 0,
@@ -427,11 +432,11 @@ test('a recorded settlement is pushed to an open panel, other units are not', as
   assert.equal(changedFrames(), 0);
 
   listener({}, 'contextPressure', {}, 1);
-  await new Promise((resolve) => setTimeout(resolve, 900));
+  await new Promise((resolve) => setTimeout(resolve, 80));
   assert.equal(changedFrames(), 0, 'a unit this panel does not show must not trigger a scan');
 
   listener({ id: 's1' }, 'tokenUsage', { uncachedInputTokens: 5, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }, 2);
-  await new Promise((resolve) => setTimeout(resolve, 1400));
+  await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(changedFrames(), 1, 'the settlement reaches the panel without a click');
 
   mounted.dispose();
@@ -457,7 +462,7 @@ test('the projection feed subscribes when sessionProjections becomes active late
     { projections, deferProjections: true },
   );
   assert.equal(listener, null, 'no listener is attached before the registry is active');
-  await new Promise((resolve) => setTimeout(resolve, 40));
+  await new Promise((resolve) => setTimeout(resolve, 50));
   mounted.activateProjections();
   assert.equal(typeof listener, 'function', 'the deferred inject callback subscribes once active');
 
@@ -476,7 +481,7 @@ test('the projection feed subscribes when sessionProjections becomes active late
   };
   await mounted.route.handler({ method: 'GET', url: CHANNEL + '/events', headers: {}, on: () => {} }, res);
   listener({ id: 's1' }, 'tokenUsage', { uncachedInputTokens: 5, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }, 1);
-  await new Promise((resolve) => setTimeout(resolve, 1200));
+  await new Promise((resolve) => setTimeout(resolve, 90));
   assert.ok(frames.some((frame) => frame.startsWith('event: changed')), 'an event reaches the stream after late activation');
   mounted.dispose();
   assert.equal(unsubscribed, 1, 'unloading the plugin disposes the late subscription');
@@ -497,10 +502,10 @@ test('a change with no stream attached is remembered and scanned on the next sum
     { sessionQuery, cachePath: null, aggregateTtlMs: 60_000 },
     { projections },
   );
-  await new Promise((resolve) => setTimeout(resolve, 120));
+  await new Promise((resolve) => setTimeout(resolve, 60));
   const before = listings;
   listener({ id: 's1' }, 'tokenUsage', { uncachedInputTokens: 5, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }, 1);
-  await new Promise((resolve) => setTimeout(resolve, 900));
+  await new Promise((resolve) => setTimeout(resolve, 80));
   assert.equal(listings, before, 'no scan runs when the debounce fires with zero streams attached');
 
   const res = fakeResponse();
@@ -508,7 +513,7 @@ test('a change with no stream attached is remembered and scanned on the next sum
   const value = JSON.parse(res.body).value;
   assert.equal(value.stale, true, 'the dirty revision makes the answer stale even inside the TTL');
   assert.equal(value.pending, true, 'and reports the queued follow-up scan');
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  await new Promise((resolve) => setTimeout(resolve, 80));
   assert.ok(listings > before, 'the summary request starts the overdue scan');
   mounted.dispose();
 });
@@ -534,11 +539,11 @@ test('a persistence flush for a still-live session is left to the projection fee
       persistence,
     },
   );
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  await new Promise((resolve) => setTimeout(resolve, 80));
   const statsBefore = stats;
   const listsBefore = lists;
   mounted.emit('session-persistence/flush', ['live']);
-  await new Promise((resolve) => setTimeout(resolve, 950));
+  await new Promise((resolve) => setTimeout(resolve, 80));
   assert.equal(stats, statsBefore, 'a live flush must not trigger a point store check');
   assert.equal(lists, listsBefore, 'nor a store backfill');
   mounted.dispose();
@@ -565,7 +570,7 @@ test('a hidden durable change from flush is reconciled from the scan listing and
       persistence,
     },
   );
-  await new Promise((resolve) => setTimeout(resolve, 120));
+  await new Promise((resolve) => setTimeout(resolve, 60));
   assert.equal(lists, 1, 'the first scan did its one full listing');
   const frames = [];
   const res = {
@@ -577,7 +582,7 @@ test('a hidden durable change from flush is reconciled from the scan listing and
   };
   await mounted.route.handler({ method: 'GET', url: CHANNEL + '/events', headers: {}, on: () => {} }, res);
   mounted.emit('session-persistence/flush', ['gone']);
-  await new Promise((resolve) => setTimeout(resolve, 1250));
+  await new Promise((resolve) => setTimeout(resolve, 90));
   assert.deepEqual(checked, [], 'no per-id stat is needed while the scan already holds a full store listing');
   assert.equal(lists, 2, 'the follow-up scan takes one store listing that serves the revision map and backfill');
   assert.ok(frames.some((frame) => frame.startsWith('event: changed')), 'the reconciled result reaches the panel');
@@ -605,16 +610,16 @@ test('a hidden durable flush with no panel is remembered and checked by the next
       persistence,
     },
   );
-  await new Promise((resolve) => setTimeout(resolve, 120));
+  await new Promise((resolve) => setTimeout(resolve, 60));
   mounted.emit('session-persistence/flush', ['hidden']);
-  await new Promise((resolve) => setTimeout(resolve, 900));
+  await new Promise((resolve) => setTimeout(resolve, 80));
   assert.deepEqual(checked, [], 'no panel is attached, so the debounce itself scans nothing');
   const res = fakeResponse();
   await mounted.route.handler(fakeRequest({ body: '{}' }), res);
   const value = JSON.parse(res.body).value;
   assert.equal(value.stale, true, 'the durable change still makes the cached answer stale');
   assert.equal(value.pending, true, 'and schedules the follow-up scan');
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await new Promise((resolve) => setTimeout(resolve, 80));
   assert.deepEqual(checked, [], 'the summary scan uses its single store listing instead of per-id stats');
   assert.equal(lists, 2, 'the summary starts one scan with one store listing');
   mounted.dispose();
@@ -636,7 +641,7 @@ test('the std:timer service owns the debounce and is cancelled on unload', async
     readSession: async () => { throw new Error('no sessions'); },
   };
   const mounted = mount(
-    { sessionQuery, cachePath: null, aggregateTtlMs: 60_000 },
+    { sessionQuery, cachePath: null, aggregateTtlMs: 60_000, changeDebounceMs: 700 },
     {
       projections: { onChanged: (fn) => { listener = fn; return () => { listener = null; }; } },
       sessions: { get: () => undefined },
